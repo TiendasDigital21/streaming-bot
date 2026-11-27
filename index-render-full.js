@@ -62,7 +62,6 @@ const {
   watchPrivateFollowups
 } = USE_PG_DB ? await import('./pg-privado.js') : await import('./privado.js');
 import {
-  PLATFORM_ALIASES,
   PRIVATE_ADMIN_MENU,
   PRIVATE_ADMIN_HELP,
   parseAdminCommand,
