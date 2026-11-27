@@ -1,0 +1,875 @@
+// Lógica pura del ASISTENTE PRIVADO del bot de grupos (privado-logica.js).
+// Sin Baileys, sin base de datos, sin efectos: solo funciones puras que se
+// pueden probar con `node --test` sin conectar nada.
+// Flujo de Rtj (2026-11-27): el mismo bot, en el mismo número, también
+// contesta en chats privados. El admin sube en privado stock/plataformas/
+// precios y el bot los lee; saluda, pregunta perfil o completa, manda el
+// stock, recomienda combos, con "quiero" manda los datos bancarios y pide
+// el comprobante, detecta la imagen del comprobante y avisa al admin para
+// que él mande los accesos manualmente (el bot NO entrega accesos).
+// Seguimiento a los 10 minutos si el cliente tarda; despedida si no contesta.
+
+export const FOLLOWUP_MS = 10 * 60 * 1000; // 10 minutos sin respuesta -> seguimiento
+export const FAREWELL_AFTER_FOLLOWUP_MS = 10 * 60 * 1000; // 10 min más sin respuesta -> despedida
+
+// Plataformas que se pueden elegir dentro de un combo (según Rtj).
+export const COMBO_PLATFORMS = [
+  'disney', 'netflix', 'prime video', 'crunchyroll', 'vix',
+  'youtube', 'apple', 'claro', 'universal'
+];
+
+// Precios de combos: NO van hardcodeados (Rtj 2026-11-27 16:44). Salen
+// SOLO de lo que el administrador sube (.combos, .stock o .url con su
+// catálogo). Sin combos subidos, el bot no recomienda combos y no inventa
+// precios (antes había un default de $100 para 2 plataformas: eliminado).
+export const COMBO_SIZE_WORDS = { duo: 2, trio: 3, cuarteto: 4 };
+
+// Precios de combos desde el texto que subió el admin (.combos o .stock).
+// Busca "2 plataformas $100", "combo 3 $150", "combo de 4 plataformas
+// $170", "Dúo $90", "Trío $150", "Cuarteto $180", etc. Lo que no
+// encuentra, no existe: no hay valores por defecto.
+export function parseComboPrices(combosText) {
+  const prices = {};
+  const t = norm(combosText || '');
+  for (const n of [2, 3, 4]) {
+    // El número del combo debe ser un token completo (no un dígito dentro
+    // de un precio como el "4" de "$140"): ni dígito antes ni después.
+    const m = t.match(new RegExp(`(?:combo(?: de)?\\s*)?(?<![0-9])${n}(?![0-9])\\s*(?:plataformas?)?\\s*\\$?\\s*(\\d+)`));
+    if (m) prices[n] = Number(m[1]);
+  }
+  // Nombres de tipo del catálogo: Dúo = 2, Trío = 3, Cuarteto = 4.
+  for (const [word, n] of Object.entries(COMBO_SIZE_WORDS)) {
+    if (prices[n] != null) continue;
+    const m = t.match(new RegExp(`\\b${word}\\b[^0-9]{0,80}?\\$?\\s*(\\d{2,4})`));
+    if (m) prices[n] = Number(m[1]);
+  }
+  return prices;
+}
+
+// Catálogo de plataformas: clave interna -> etiqueta y alias para detectar
+// lo que escribe el cliente. Las claves coinciden con las del bot de grupos
+// (INFO_KEYS) para que el admin copie y pegue los mismos textos.
+export const PLATFORMS = [
+  { key: 'netflix', label: 'Netflix', aliases: ['netflix'] },
+  { key: 'disney', label: 'Disney+', aliases: ['disney', 'disney+', 'disney plus'] },
+  { key: 'prime video', label: 'Prime Video', aliases: ['prime video', 'prime', 'amazon prime'] },
+  { key: 'hbo', label: 'Max (HBO)', aliases: ['max', 'hbo', 'hbo max'] },
+  { key: 'crunchyroll', label: 'Crunchyroll', aliases: ['crunchyroll', 'crunchy'] },
+  { key: 'paramount', label: 'Paramount+', aliases: ['paramount', 'paramount+'] },
+  { key: 'vix', label: 'ViX Premium', aliases: ['vix', 'vix premium'] },
+  { key: 'youtube', label: 'YouTube Premium', aliases: ['youtube', 'youtube premium', 'yt premium'] },
+  { key: 'spotify', label: 'Spotify', aliases: ['spotify'] },
+  { key: 'apple', label: 'Apple TV', aliases: ['apple tv', 'apple'] },
+  { key: 'claro', label: 'Claro Video', aliases: ['claro video', 'claro'] },
+  { key: 'fox', label: 'Fox One', aliases: ['fox one', 'fox'] },
+  { key: 'universal', label: 'Universal+', aliases: ['universal+', 'universal'] },
+  { key: 'viki', label: 'Rakuten Viki', aliases: ['rakuten viki', 'viki'] },
+  { key: 'kocowa', label: 'KOCOWA+', aliases: ['kocowa', 'kocowa+'] },
+  { key: 'canva', label: 'Canva', aliases: ['canva'] },
+  { key: 'chatgpt', label: 'ChatGPT', aliases: ['chatgpt', 'chat gpt'] },
+  { key: 'gemini', label: 'Gemini', aliases: ['gemini'] },
+  { key: 'office', label: 'Office 365', aliases: ['office 365', 'office'] },
+  { key: 'capcut', label: 'CapCut Pro', aliases: ['capcut', 'capcut pro'] },
+  { key: 'iptv', label: 'IPTV', aliases: ['iptv'] }
+];
+
+export function platformLabel(key) {
+  const p = PLATFORMS.find((x) => x.key === key);
+  return p ? p.label : key;
+}
+
+// Normaliza texto: minúsculas, sin acentos, espacios simples.
+export function norm(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9+ ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Hora (0-23) en Villahermosa para saludos y despedidas.
+export function hourVillahermosa(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('es-MX', {
+    hour: 'numeric', hour12: false, timeZone: 'America/Mexico_City'
+  }).formatToParts(date);
+  const h = parts.find((p) => p.type === 'hour');
+  return Number(h ? h.value : 12) % 24;
+}
+
+export function timeGreeting(date = new Date()) {
+  const h = hourVillahermosa(date);
+  if (h >= 5 && h < 12) return 'buenos días';
+  if (h >= 12 && h < 19) return 'buenas tardes';
+  return 'buenas noches';
+}
+
+export function timeFarewell(date = new Date()) {
+  const h = hourVillahermosa(date);
+  if (h >= 5 && h < 12) return 'bonito día';
+  if (h >= 12 && h < 19) return 'bonita tarde';
+  return 'bonita noche';
+}
+
+function capFirst(s) {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+}
+
+// Detecta el saludo que usó el cliente ("buenos días", "buenas tardes",
+// "buenas noches", "buen dia", "hola" no es saludo de hora).
+export function detectGreeting(text) {
+  const t = norm(text);
+  if (/\bbuenos dias\b/.test(t) || /\bbuen dia\b/.test(t)) return 'buenos días';
+  if (/\bbuenas tardes\b/.test(t)) return 'buenas tardes';
+  if (/\bbuenas noches\b/.test(t)) return 'buenas noches';
+  return null;
+}
+
+export function greetingReply(text, now = new Date()) {
+  const g = detectGreeting(text) || timeGreeting(now);
+  return `${capFirst(g)}, ¿le puedo ayudar en algo? 😊`;
+}
+
+// Plataformas mencionadas en el texto del cliente (sin duplicar, en el
+// orden en que aparecen). Alias largos primero para no confundir
+// "prime video" con "prime" ni "apple tv" con "apple".
+export function extractPlatforms(text) {
+  const t = ` ${norm(text)} `;
+  const found = [];
+  const sorted = [...PLATFORMS].sort((a, b) => {
+    const la = Math.max(...a.aliases.map((x) => x.length));
+    const lb = Math.max(...b.aliases.map((x) => x.length));
+    return lb - la;
+  });
+  for (const p of sorted) {
+    for (const alias of [...p.aliases].sort((a, b) => b.length - a.length)) {
+      const idx = t.indexOf(` ${alias} `);
+      if (idx !== -1) {
+        if (!found.find((f) => f.key === p.key)) found.push({ key: p.key, idx });
+        break;
+      }
+      // Alias al inicio o al final del texto (sin espacio a un lado).
+      if (t.startsWith(`${alias} `) || t.endsWith(` ${alias}`) || t.trim() === alias) {
+        if (!found.find((f) => f.key === p.key)) found.push({ key: p.key, idx: t.indexOf(alias) });
+        break;
+      }
+    }
+  }
+  return found.sort((a, b) => a.idx - b.idx).map((f) => f.key);
+}
+
+export function comboPlatformsLabel() {
+  return 'Disney, Netflix, Prime Video, Crunchyroll, ViX Premium, YouTube Premium, Apple TV, Claro Video y Universal+';
+}
+
+// Recomendación de combo cuando el cliente mencionó 1 plataforma.
+// Solo menciona los tamaños que el admin sí subió; si no subió combos,
+// devuelve null y el bot no recomienda nada (no inventa precios).
+export function buildComboRecommendation(mentionedKeys, prices) {
+  const sizes = [2, 3, 4].filter((n) => prices[n] != null);
+  if (!sizes.length) return null;
+  const labels = mentionedKeys.map(platformLabel).join(', ');
+  const inCombo = mentionedKeys.filter((k) => COMBO_PLATFORMS.includes(k));
+  const base = inCombo.length ? inCombo.map(platformLabel).join(', ') : labels;
+  const offers = sizes.map((n) => `el combo de *${n} plataformas* te sale en *$${prices[n]}*`).join(' y ');
+  return `💡 *Te conviene el combo:* ${offers}.\n` +
+    `El combo incluye ${base} y las demás a elegir entre ${comboPlatformsLabel()}.\n` +
+    `¿Te armo un combo o prefieres solo ${labels}?`;
+}
+
+// Oferta de combo cuando el cliente ya dijo 2, 3 o 4 plataformas.
+export function buildComboOffer(platformKeys, prices) {
+  const n = platformKeys.length;
+  const labels = platformKeys.map(platformLabel);
+  const last = labels.pop();
+  const joined = labels.length ? `${labels.join(', ')} y ${last}` : last;
+  if (!prices[n]) return null;
+  return `🎁 El combo de *${n} plataformas* (${joined}) te sale en *$${prices[n]}*.\n` +
+    `Si te animas, mándame *"quiero"* y te paso los datos para transferir.`;
+}
+
+// ¿El cliente quiere comprar? ("quiero", "lo compro", "me interesa").
+// "deme"/"dame" NO es comprar: es pedir la oferta (ej. "deme Paramount,
+// Disney y Claro Video" -> el bot cobra el combo, paso 5 del flujo).
+export function detectWant(text) {
+  const t = norm(text);
+  return /\bquiero\b/.test(t) ||
+    /\blo compro\b/.test(t) || /\blo quiero\b/.test(t) || /\bme lo llevo\b/.test(t) ||
+    /\bme interesa\b/.test(t);
+}
+
+// ¿El cliente dice que no?
+export function detectNo(text) {
+  const t = norm(text);
+  return /^(no|no gracias|no me interesa|no quiero|ahorita no|por ahora no|luego|mejor no)\b/.test(t) ||
+    /\bno gracias\b/.test(t) || /\bno me interesa\b/.test(t);
+}
+
+// ¿El cliente pide la lista de cuentas / precios?
+export function detectAskStock(text) {
+  const t = norm(text);
+  return /que cuentas tienen/.test(t) || /que plataformas/.test(t) || /que tienen/.test(t) ||
+    /lista de precios/.test(t) || /\bprecios\b/.test(t) || /catalogo/.test(t) ||
+    /que venden/.test(t) || /que ofrecen/.test(t) || /cuentas disponibles/.test(t);
+}
+
+// ¿Perfil o cuenta completa?
+export function detectKind(text) {
+  const t = norm(text);
+  if (/\bperfil\b/.test(t)) return 'perfil';
+  if (/completa|cuenta completa|privada|cuenta privada/.test(t)) return 'completa';
+  return null;
+}
+
+// Busca la línea del stock del admin que menciona una plataforma.
+export function findInStock(stockText, platformKey) {
+  const label = platformLabel(platformKey);
+  const lines = String(stockText || '').split('\n');
+  const needle = norm(label).split(' ')[0];
+  for (const line of lines) {
+    if (norm(line).includes(needle)) return line.trim();
+  }
+  return null;
+}
+
+// Texto del stock/precios para el cliente, con lo que subió el admin.
+export function buildStockText(catalog) {
+  const parts = [];
+  if (catalog.stock && String(catalog.stock).trim()) parts.push(`📦 *CUENTAS DISPONIBLES*\n\n${String(catalog.stock).trim()}`);
+  const saved = Object.keys(catalog.platforms || {}).filter((k) => String(catalog.platforms[k] || '').trim());
+  if (saved.length && !parts.length) {
+    parts.push('📦 *CUENTAS DISPONIBLES*\n\n' + saved.map((k) => `• *${platformLabel(k)}:* ${String(catalog.platforms[k]).trim()}`).join('\n'));
+  }
+  if (catalog.combos && String(catalog.combos).trim()) parts.push(`🎁 *COMBOS*\n\n${String(catalog.combos).trim()}`);
+  return parts.length ? parts.join('\n\n') : null;
+}
+
+export function buildBankDetailsText(pagoText) {
+  return `💳 *DATOS PARA TRANSFERIR*\n\n${String(pagoText).trim()}\n\n` +
+    `Después de realizar tu transferencia, mándame tu comprobante por favor para que se te puedan entregar tus accesos. 🙏`;
+}
+
+export function buildReceiptAck() {
+  // Palabras de Rtj (2026-11-27 16:44): el bot le dice al cliente "ok, unos
+  // minutos por favor" como una persona, para que Rtj le entregue el acceso.
+  return `Ok, unos minutos por favor, en un momento le entregamos su acceso. 🙏`;
+}
+
+export function buildAdminReceiptNotice(clientName, clientNumber, platforms, kind) {
+  const who = clientName ? `${clientName} (${clientNumber})` : clientNumber;
+  const what = platforms.length ? platforms.map(platformLabel).join(', ') : 'sin especificar';
+  return `🔔 *COMPROBANTE RECIBIDO*\n\n👤 Cliente: *${who}*\n📺 Plataformas: *${what}*${kind ? ` (${kind})` : ''}\n\n` +
+    `El cliente mandó su comprobante de transferencia. Mándale los accesos manualmente por este chat.`;
+}
+
+export function buildFollowupText() {
+  return `👋 Hola, ¿sigues ahí? Quedo al pendiente por si te interesa alguna cuenta. Si quieres, te mando la lista de precios. 😊`;
+}
+
+export function buildClosingText(now = new Date()) {
+  return `Que tenga ${timeFarewell(now)}. ¡Gracias por escribirnos! 🙏`;
+}
+
+// Máquina de seguimiento: ¿qué toca mandar a este cliente ahora?
+// conv: { state, lastMsgAt, followupSentAt }. Devuelve 'followup', 'farewell' o null.
+export function nextFollowup(conv, now = Date.now()) {
+  if (!conv) return null;
+  const activeStates = ['greeted', 'browsing', 'asked-kind', 'wants'];
+  if (!activeStates.includes(conv.state)) return null;
+  if (!conv.followupSentAt) {
+    if (now - Number(conv.lastMsgAt || 0) >= FOLLOWUP_MS) return 'followup';
+    return null;
+  }
+  if (now - Number(conv.followupSentAt) >= FAREWELL_AFTER_FOLLOWUP_MS) return 'farewell';
+  return null;
+}
+
+// Texto de ayuda del admin en privado. Encendido/apagado SOLO por comando
+// de texto (.activar / .apagar): en WhatsApp NO hay botones para esto
+// (aclaración de Rtj 2026-11-27). Los botones Pausar/Desconectar existen
+// solo en el panel web.
+// Encendido/apagado POR CHAT (Rtj 2026-11-27 16:59): .activar <número> y
+// .apagar <número> prenden y apagan el bot solo en el chat de ese cliente
+// (por ejemplo, si no va a comprar). Sin número es el asistente completo.
+export const PRIVATE_ADMIN_MENU = `🤖 *ASISTENTE PRIVADO*
+
+⚡ *.activar* (o *.on*) — Prender mi asistente privado
+⚡ *.apagar* (o *.off*) — Apagar mi asistente privado
+⚡ *.activar <número>* — Volver a prender el bot en el chat de ese cliente
+⚡ *.apagar <número>* — Apagar el bot en el chat de ese cliente (ya no le contesta hasta que lo prendas)
+
+*CARGAR INFORMACIÓN (solo tú, en privado)*
+⚡ *.stock* [info] — Guardar mi lista de stock y precios
+⚡ *.pago* [info] — Guardar mis datos bancarios
+⚡ *.guardar* [número] — Guardar una conversación para que el bot aprenda
+
+Para revisar tus conversaciones con clientes escribe *.conversaciones*.
+
+⚡ *.ayuda* — Cómo usar cada comando
+
+> El panel manda: si tu asistente no está prendido desde el panel (sub-menú Bots de chat privado), .activar no funciona en el chat.
+> El bot conversa con tus clientes con lo que tú subas aquí.
+> Los accesos los mandas tú manualmente.`;
+
+// Ayuda del admin en privado (.ayuda): explica cómo funciona cada
+// comando del administrador y cómo usarlo para mayor eficiencia.
+// Es SOLO para quien administra el bot: el cliente nunca ve un menú de
+// comandos y .ayuda no se le muestra (Rtj 2026-11-27 17:04).
+export const PRIVATE_ADMIN_HELP = `📖 *AYUDA DEL ADMINISTRADOR*
+
+*PRENDER Y APAGAR*
+⚡ *.activar* — Prende tu asistente privado (también .on).
+⚡ *.apagar* — Lo apaga (también .off).
+⚡ *.activar <número>* / *.apagar <número>* — Prende o apaga el bot solo en el chat de ese cliente (por ejemplo, si no va a comprar). El bot no le contesta hasta que lo vuelvas a prender.
+> El panel manda: si tu asistente no está prendido desde el panel (sub-menú Bots de chat privado), .activar no funciona.
+
+*CARGAR INFORMACIÓN (así el bot responde mejor)*
+⚡ *.stock [info]* — Guarda tu lista de stock y precios. Cuando un cliente pregunte un precio, el bot lo busca aquí y responde. Ejemplo: *.stock Disney perfil $65, completa $150*.
+⚡ *.combos [info]* — Guarda tus combos. El bot los recomienda cuando el cliente menciona plataformas. Los combos salen solo de lo que tú subas: si no subes nada, no recomienda combos ni inventa precios.
+⚡ *.pago [info]* — Guarda tus datos bancarios. Cuando el cliente diga "quiero", el bot le muestra estos datos y le pide el comprobante.
+⚡ *.url [enlace]* — Comando oculto (no aparece en ningún menú): el bot lee la URL y carga la información. Con tu catálogo de Neocities actualiza stock, combos y precios de una vez. Con un enlace de YouTube lo reconoce como video y pasa el enlace.
+
+*QUE EL BOT APRENDA COMO TÚ*
+⚡ *.conversaciones* — Ve tus conversaciones con clientes.
+⚡ *.ver <número>* — Lee una conversación.
+⚡ *.borrar <número> <línea>* — Borra lo que el bot NO debe aprender.
+⚡ *.guardar <número>* — Guarda la conversación curada: el bot aprende a responder como tú.
+⚡ *.saber* — Ve lo que tu asistente ya aprendió. *.olvidar <id>* borra algo mal aprendido.
+
+*OTROS*
+⚡ *.responder <número> <mensaje>* — Mándale un mensaje tú mismo a un cliente.
+⚡ *.menu* — Menú corto de comandos. *.info* — Estado de tu asistente.`;
+
+// ---- Interruptor maestro del panel + encendido por chat (v3, 2026-11-27) ----
+// El bot privado solo responde en un chat si se cumplen las 4 condiciones:
+//   1) el rentero está activado en el panel (panelActive, interruptor
+//      maestro: sin activación en el panel, .activar del cliente no
+//      funciona — es la puerta de pago);
+//   2) el asistente está prendido (.activar, active);
+//   3) no está en pausa (paused);
+//   4) el chat está activado (chatEnabled, por defecto true; el admin lo
+//      apaga con .apagar <número> para un cliente que no va a comprar).
+// Devuelve { ok: true } o { ok: false, reason: 'panel' | 'off' | 'paused' | 'chat' }.
+export function canPrivateBotReply({ owner, conv } = {}) {
+  if (!owner) return { ok: false, reason: 'panel' };
+  if (!owner.panelActive) return { ok: false, reason: 'panel' };
+  if (!owner.active) return { ok: false, reason: 'off' };
+  if (owner.paused) return { ok: false, reason: 'paused' };
+  if (conv && conv.chatEnabled === false) return { ok: false, reason: 'chat' };
+  return { ok: true, reason: null };
+}
+
+// Respuestas del bot cuando un cliente manda .activar en su chat privado.
+export function buildClientActivatedReply() {
+  return `✅ Listo, ya estoy activo para atenderte. ¿Qué cuenta te interesa? Puedo mandarte la lista de precios si quieres. 😊`;
+}
+
+export function buildClientNotPanelActiveReply() {
+  return `⛔ Este asistente privado no está activado. Pídele a tu administrador que lo active desde el panel para que pueda atenderte.`;
+}
+
+export function buildClientPausedReply() {
+  return `⏸️ El asistente está en pausa por el momento. Inténtalo más tarde.`;
+}
+
+export function buildClientOffReply() {
+  return `⏸️ El asistente está apagado por el momento. Pídele al administrador que lo prenda con .activar.`;
+}
+
+// ---- Enrutado por rentero (independencia total) ----
+// Si 10 personas rentan, las 10 tienen su bot privado independiente: cada
+// cliente queda ligado a UN rentero (su número registrado) y solo ve el
+// catálogo, el stock y las respuestas de ese rentero. Nada se cruza.
+// Regla de enrutado en el primer contacto (luego queda fijo en la
+// conversación guardada):
+//   1) conversación previa con un rentero -> ese rentero (fijo);
+//   2) el cliente es miembro del grupo de UN solo rentero -> ese rentero;
+//   3) si no hay forma de saberlo -> el rentero por defecto (el dueño
+//      del bot, primer rentero activo registrado).
+// PENDIENTE de confirmar con Rtj: si un cliente está en grupos de varios
+// renteros, hoy gana el primer rentero registrado (se avisa con via='group'
+// y ambiguous=true). Otra opción sería preguntarle al cliente de qué
+// tienda es, o que cada rentero tenga su propio número de bot.
+export function resolveOwnerForClient({ clientNumber, conversations = [], groupMemberships = [], defaultOwner = null }) {
+  const clean = String(clientNumber || '').replace(/\D/g, '');
+  if (!clean) return { ownerNumber: defaultOwner, via: 'default', ambiguous: false };
+  const prior = conversations.find((c) => String(c.clientNumber || '').replace(/\D/g, '') === clean && c.ownerNumber);
+  if (prior) return { ownerNumber: prior.ownerNumber, via: 'conversation', ambiguous: false };
+  const owners = groupMemberships
+    .filter((g) => (g.members || []).some((m) => String(m).replace(/\D/g, '') === clean))
+    .map((g) => g.ownerNumber)
+    .filter((o, i, arr) => o && arr.indexOf(o) === i);
+  if (owners.length === 1) return { ownerNumber: owners[0], via: 'group', ambiguous: false };
+  if (owners.length > 1) return { ownerNumber: owners[0], via: 'group', ambiguous: true };
+  return { ownerNumber: defaultOwner, via: 'default', ambiguous: false };
+}
+
+// ---- Base de conocimiento (aprendizaje del bot privado) ----
+// NO es entrenamiento de un modelo: es recuperación de respuestas que el
+// administrador ya aprobó con .guardar. El bot busca en lo guardado la
+// respuesta a una pregunta parecida y responde como si fuera el admin.
+// Todo es por rentero: cada admin tiene su propia base, nada se cruza.
+const STOPWORDS = new Set(('que de la el en y a los las un una para con por su al lo como mas pero sus le ya o este si porque esta entre cuando cuanto cuanta cuantos cuantas cual cuales muy sin sobre tambien me hasta hay donde quien desde todo nos durante todos uno les ni contra eso ante ellos e esto mi antes algunos yo otro otras otra el tanto esa estos mucho quienes nada muchos poco ella estar estas algunas algo nosotros mis tu te ti tus ellas nosotras vosotros vosotras os mio mia mios mias tuyo tuya tuyos tuyas suyo suya suyos suyas nuestro nuestra nuestros nuestras vuestro vuestra vuestros vuestras esos esas estoy estas esta estamos estais estan este estes estemos esteis esten estare estaras estara estaremos estareis estaran estaria estarias estariamos estariais estarian estaba estabas estabamos estabais estaban estuve estuviste estuvo estuvimos estuvisteis estuvieron estuviera estuvieras estuvieramos estuvierais estuvieran estuviese estuvieses estuviesemos estuvieseis estuviesen estando estado estada estados estadas estad he has ha hemos habeis han haya hayas hayamos hayais hayan habre habras habra habremos habreis habran habria habrias habriamos habriais habrian habia habias habiamos habiais habian hube hubiste hubo hubimos hubisteis hubieron hubiera hubieras hubieramos hubierais hubieran hubiese hubieses hubiesemos hubieseis hubiesen habiendo habido habida habidos habidas soy eres es somos sois son sea seas seamos seais sean sere seras sera seremos sereis seran seria serias seriamos seriais serian era eras eramos erais eran fui fuiste fue fuimos fuisteis fueron fuera fueras fueramos fuerais fueran fuese fueses fuesemos fueseis fuesen siendo sido sed tengo tienes tiene tenemos teneis tienen tenga tengas tengamos tengais tengan tendre tendras tendra tendremos tendreis tendran tendria tendrias tendriamos tendriais tendrian tenia tenias teniamos teniais tenian tuve tuviste tuvo tuvimos tuvisteis tuvieron tuviera tuvieras tuvieramos tuvierais tuvieran tuviese tuvieses tuviesemos tuvieseis tuviesen teniendo tenido tenida tenidos tenidas tened hola buenos dias tardes noches gracias favor porfa porfavor').split(' '));
+
+// Palabras con contenido de un texto (sin palabras vacías, sin duplicar).
+export function contentWords(text) {
+  return [...new Set(norm(text).split(' ').filter((w) => w.length > 2 && !STOPWORDS.has(w)))];
+}
+
+// Puntuación 0..1 entre una pregunta nueva y una pregunta guardada:
+// palabras con contenido compartidas / palabras de la pregunta nueva.
+// +1 si la pregunta guardada contiene la frase completa de la nueva.
+export function scoreKnowledge(question, entryQuestion) {
+  const q = contentWords(question);
+  if (!q.length) return 0;
+  const e = new Set(contentWords(entryQuestion));
+  const shared = q.filter((w) => e.has(w)).length;
+  let score = shared / q.length;
+  const nq = norm(question);
+  const ne = norm(entryQuestion);
+  if (ne && nq && (ne.includes(nq) || nq.includes(ne))) score = Math.max(score, 0.9);
+  return Math.min(1, score);
+}
+
+export const KNOWLEDGE_THRESHOLD = 0.5;
+
+// Busca en la base de conocimiento del rentero la mejor respuesta.
+// Devuelve { entry, score } o null si nada se parece lo suficiente.
+export function findKnowledgeAnswer(text, entries, threshold = KNOWLEDGE_THRESHOLD) {
+  let best = null;
+  for (const entry of entries || []) {
+    const score = scoreKnowledge(text, entry.question || '');
+    if (score >= threshold && (!best || score > best.score)) best = { entry, score };
+  }
+  return best;
+}
+
+// Textos del bot que NUNCA se aprenden (respuestas genéricas, no del admin).
+const NON_LEARNABLE = ['no te entendí', 'te comparto la lista de precios en un momento'];
+
+// Extrae pares pregunta/respuesta de una conversación curada (transcript:
+// [{ role: 'client'|'bot'|'admin', text }]). Cada mensaje del cliente con
+// la respuesta siguiente (del bot o del admin) forma un par. Se saltan las
+// respuestas genéricas del bot y los mensajes vacíos.
+export function extractQAPairs(transcript) {
+  const pairs = [];
+  const msgs = (transcript || []).filter((m) => m && String(m.text || '').trim());
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i].role !== 'client') continue;
+    const reply = msgs[i + 1];
+    if (!reply || (reply.role !== 'bot' && reply.role !== 'admin')) continue;
+    const answer = String(reply.text || '').trim();
+    if (!answer) continue;
+    if (NON_LEARNABLE.some((x) => norm(answer).includes(norm(x)))) continue;
+    pairs.push({ question: String(msgs[i].text).trim(), answer });
+  }
+  return pairs;
+}
+
+// ---- .url (comando OCULTO, solo para el administrador) ----
+// .url [espacio] [URL]: el admin le manda una URL al bot y el bot la lee
+// para cargar información. NO aparece en ningún menú ni ayuda del cliente:
+// solo lo conoce el admin.
+//  - Catálogo de Neocities (https://streaming824.neocities.org): saca los
+//    precios de perfiles, cuentas completas, combos y trámites y actualiza
+//    el stock/combos del admin. La página se ve con JavaScript en el
+//    navegador, pero los datos vienen DENTRO del HTML (arreglos en el
+//    <script>), así que una descarga normal del HTML sí los trae.
+//  - Enlace de YouTube: lo reconoce como video y responde con el enlace.
+//  - Otra página: intenta sacar líneas de precios; si no hay nada, avisa.
+// NO modifica la página ni el código de Neocities: solo LEE la URL. La
+// idea de actualizar Neocities desde el chat queda aplazada para después,
+// con Telegram (decisión de Rtj 2026-11-27 16:48).
+
+export function extractYouTubeVideoId(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  let m = url.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
+  if (m) return m[1];
+  m = url.match(/youtu\.be\/([A-Za-z0-9_-]{6,})/);
+  if (m) return m[1];
+  m = url.match(/youtube\.com\/shorts\/([A-Za-z0-9_-]{6,})/);
+  if (m) return m[1];
+  m = url.match(/youtube\.com\/embed\/([A-Za-z0-9_-]{6,})/);
+  if (m) return m[1];
+  return null;
+}
+
+// ¿Qué tipo de URL es? kind: 'youtube' | 'neocities' | 'web' | 'invalid'.
+export function classifyUrl(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) return { kind: 'invalid', url };
+  let host = '';
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return { kind: 'invalid', url };
+  }
+  const videoId = extractYouTubeVideoId(url);
+  if (videoId) return { kind: 'youtube', url, videoId };
+  if (host === 'neocities.org' || host.endsWith('.neocities.org')) return { kind: 'neocities', url };
+  return { kind: 'web', url };
+}
+
+// Título de un video de YouTube desde el HTML descargado (og:title o
+// <title>). YouTube a veces bloquea la descarga: si no hay título, null.
+export function extractYouTubeTitle(html) {
+  const src = String(html || '');
+  const m = src.match(/<meta property="og:title" content="([^"]+)"/i) ||
+    src.match(/<title>([^<]+)<\/title>/i);
+  if (!m) return null;
+  return m[1].trim().replace(/\s*-\s*YouTube\s*$/i, '');
+}
+
+// Extrae el literal de un arreglo `const <name> = [...]` del HTML, con
+// balance de corchetes/llaves y respetando comillas. Devuelve el texto del
+// arreglo o null si no está.
+function extractArrayLiteral(src, varName) {
+  const start = src.search(new RegExp(`const\\s+${varName}\\s*=\\s*\\[`));
+  if (start === -1) return null;
+  const open = src.indexOf('[', start);
+  if (open === -1) return null;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = open; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '[' || ch === '{') depth++;
+    else if (ch === ']' || ch === '}') {
+      depth--;
+      if (depth === 0) return src.slice(open, i + 1);
+    }
+  }
+  return null;
+}
+
+function parseProfileEntries(arrayText) {
+  const out = [];
+  if (!arrayText) return out;
+  const re = /\[\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,\s*(\d+)\s*\]/g;
+  let m;
+  while ((m = re.exec(arrayText))) {
+    out.push({ name: m[1], brand: m[2], key: m[3], desc: m[4], price: Number(m[5]) });
+  }
+  return out;
+}
+
+function parseComboEntries(arrayText) {
+  const out = [];
+  if (!arrayText) return out;
+  const re = /\{\s*name\s*:\s*"([^"]*)"\s*,\s*type\s*:\s*"([^"]*)"\s*,\s*items\s*:\s*\[([^\]]*)\]\s*,\s*price\s*:\s*(\d+)\s*\}/g;
+  let m;
+  while ((m = re.exec(arrayText))) {
+    const items = [...m[3].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+    out.push({ name: m[1], type: m[2], items, price: Number(m[4]) });
+  }
+  return out;
+}
+
+function parseProcedureEntries(arrayText) {
+  const out = [];
+  if (!arrayText) return out;
+  const re = /\[\s*"([^"]*)"\s*,\s*"([^"]*)"\s*,\s*(\d+)\s*\]/g;
+  let m;
+  while ((m = re.exec(arrayText))) {
+    out.push({ name: m[1], desc: m[2], price: Number(m[3]) });
+  }
+  return out;
+}
+
+// Lee el HTML de una página y saca la información del catálogo:
+// perfiles, cuentas completas, combos y trámites. Si la página no trae
+// los arreglos del catálogo, intenta un genérico: líneas con nombre de
+// plataforma y precio ($). Devuelve { profiles, accounts, combos,
+// procedures, genericLines }.
+export function parseCatalogHtml(html) {
+  const src = String(html || '');
+  const result = { profiles: [], accounts: [], combos: [], procedures: [], genericLines: [] };
+  result.profiles = parseProfileEntries(extractArrayLiteral(src, 'profiles'));
+  result.accounts = parseProfileEntries(extractArrayLiteral(src, 'accounts'));
+  result.combos = parseComboEntries(extractArrayLiteral(src, 'combos'));
+  result.procedures = parseProcedureEntries(extractArrayLiteral(src, 'procedures'));
+  if (!result.profiles.length && !result.accounts.length && !result.combos.length && !result.procedures.length) {
+    // Genérico: texto visible con nombre de plataforma y precio.
+    const text = src.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, '\n');
+    for (const line of text.split('\n')) {
+      const t = line.trim();
+      if (!t || t.length > 160) continue;
+      if (/\$\s?\d+/.test(t) && extractPlatforms(t).length) result.genericLines.push(t);
+    }
+  }
+  return result;
+}
+
+// Convierte lo parseado del catálogo en lo que guarda el bot:
+// stock (perfiles, cuentas completas y trámites), combos (nombrados y
+// genéricos por tamaño) y precios por plataforma (perfil/completa).
+export function buildCatalogFromParsed(parsed) {
+  const stockLines = [];
+  const platforms = {};
+  const byKey = {};
+  for (const p of parsed.profiles || []) {
+    stockLines.push(`• ${p.name} — Perfil: $${p.price}`);
+    byKey[p.key] = byKey[p.key] || {};
+    byKey[p.key].perfil = p.price;
+  }
+  for (const a of parsed.accounts || []) {
+    stockLines.push(`• ${a.name} — Cuenta completa: $${a.price}`);
+    byKey[a.key] = byKey[a.key] || {};
+    byKey[a.key].completa = a.price;
+  }
+  for (const [key, v] of Object.entries(byKey)) {
+    const parts = [];
+    if (v.perfil != null) parts.push(`Perfil $${v.perfil}`);
+    if (v.completa != null) parts.push(`Completa $${v.completa}`);
+    if (parts.length) platforms[key] = parts.join(', ');
+  }
+  if ((parsed.procedures || []).length) {
+    stockLines.push('', '📄 TRÁMITES');
+    for (const pr of parsed.procedures) stockLines.push(`• ${pr.name}: $${pr.price}`);
+  }
+  if ((parsed.genericLines || []).length) {
+    for (const line of parsed.genericLines) stockLines.push(`• ${line}`);
+  }
+
+  const comboLines = [];
+  const sizePrice = {};
+  const sizeOfType = { 'Dúo': 2, 'Trío': 3, 'Cuarteto': 4 };
+  for (const c of parsed.combos || []) {
+    comboLines.push(`• ${c.name} (${c.items.join(' + ')}): $${c.price}`);
+    const n = sizeOfType[c.type];
+    if (n && (sizePrice[n] == null || c.price < sizePrice[n])) sizePrice[n] = c.price;
+  }
+  for (const n of [2, 3, 4]) {
+    if (sizePrice[n] != null) comboLines.push(`Combo de ${n} plataformas: $${sizePrice[n]}`);
+  }
+
+  return {
+    stock: stockLines.join('\n').trim(),
+    combos: comboLines.join('\n').trim(),
+    platforms
+  };
+}
+
+// Resumen que le manda el bot al admin después de leer una URL.
+export function formatUrlImportSummary(parsed, url) {
+  const counts = [];
+  if (parsed.profiles.length) counts.push(`${parsed.profiles.length} perfiles`);
+  if (parsed.accounts.length) counts.push(`${parsed.accounts.length} cuentas completas`);
+  if (parsed.combos.length) counts.push(`${parsed.combos.length} combos`);
+  if (parsed.procedures.length) counts.push(`${parsed.procedures.length} trámites`);
+  if (parsed.genericLines.length) counts.push(`${parsed.genericLines.length} precios`);
+  const host = (() => { try { return new URL(url).hostname; } catch { return url; } })();
+  if (!counts.length) return `⚠️ Leí ${host} pero no encontré precios de perfiles, combos ni trámites ahí. Revisa que la URL sea la de tu catálogo.`;
+  return `✅ Leí tu catálogo de ${host}:\n• ${counts.join('\n• ')}\n\nYa actualicé tus precios y combos: el bot responde a tus clientes con estos datos.`;
+}
+
+// Respuesta para un enlace de YouTube (.url con video). En WhatsApp el bot
+// NO puede poner un reproductor dentro del chat: solo pasa el enlace y el
+// cliente lo toca para abrirlo y verlo.
+export function buildYouTubeLinkReply(url, title = null) {
+  const id = extractYouTubeVideoId(url);
+  const watch = id ? `https://www.youtube.com/watch?v=${id}` : String(url || '').trim();
+  return `🎬 *Video de YouTube*${title ? `\n${title}` : ''}\n\n${watch}\n\nTócalo para abrirlo y verlo.\n\n> En WhatsApp el bot no puede poner un reproductor dentro del chat: solo te pasa el enlace y lo abres tú.`;
+}
+
+// Parsea un comando del admin en privado. Devuelve { cmd, arg, platformKey }
+// o null si no es un comando de admin. Los comandos son solo de texto.
+export function parseAdminCommand(body) {
+  const text = String(body || '').trim();
+  if (!text.startsWith('.')) return null;
+  const withoutDot = text.slice(1).trim();
+  const firstWord = withoutDot.split(/\s+/)[0].toLowerCase();
+  const rest = withoutDot.slice(firstWord.length).trim();
+  const simple = ['activar', 'apagar', 'menu', 'ayuda', 'info', 'conversaciones', 'saber'];
+  if (simple.includes(firstWord)) return { cmd: firstWord, arg: rest, platformKey: null };
+  // Alias de encendido/apagado (Rtj 2026-11-27): .on = .activar, .off = .apagar.
+  if (firstWord === 'on') return { cmd: 'activar', arg: rest, platformKey: null };
+  if (firstWord === 'off') return { cmd: 'apagar', arg: rest, platformKey: null };
+  if (['stock', 'pago', 'combos', 'ver', 'borrar', 'responder', 'guardar', 'olvidar', 'url'].includes(firstWord)) {
+    return { cmd: firstWord, arg: rest, platformKey: null };
+  }
+  const platform = PLATFORMS.find((p) => p.key === firstWord || p.aliases.includes(firstWord));
+  if (platform) return { cmd: 'platform', arg: rest, platformKey: platform.key };
+  return null;
+}
+
+// Decide qué responderle a un cliente en privado.
+// Entrada: { text, hasImage, conv, catalog, kbEntries, now }
+// conv: conversación guardada o null. catalog: { stock, pago, combos, platforms }.
+// kbEntries: base de conocimiento del rentero (pares aprobados con .guardar).
+// Si el flujo de ventas no sabe qué responder, busca en lo aprendido antes
+// de decir "no te entendí": el bot responde como si fuera el admin.
+// Devuelve { replies, nextState, platforms, kind, comboOffered, kbUsed, notifyAdmin }.
+export function decideClientReply({ text = '', hasImage = false, conv = null, catalog = {}, kbEntries = [], now = Date.now() }) {
+  const state = conv?.state || null;
+  const savedPlatforms = conv?.platforms || [];
+  const savedKind = conv?.kind || null;
+  const comboOffered = Boolean(conv?.comboOffered);
+  // Los combos van en .combos Y en .stock (Rtj 2026-11-27 16:44): se leen
+  // de los dos textos juntos. Sin combos subidos no hay precios de combo.
+  const prices = parseComboPrices(`${catalog.combos || ''}\n${catalog.stock || ''}`);
+  const stockText = buildStockText(catalog);
+  const out = { replies: [], nextState: state || 'greeted', platforms: savedPlatforms, kind: savedKind, comboOffered, kbUsed: false, kbId: null, notifyAdmin: null };
+
+  // 1) Imagen = comprobante (en cualquier momento de la conversación).
+  if (hasImage) {
+    out.replies.push(buildReceiptAck());
+    out.nextState = 'receipt';
+    out.notifyAdmin = { kind: 'receipt', platforms: savedPlatforms, platformKind: savedKind };
+    return out;
+  }
+
+  const t = norm(text);
+  if (!t) return out;
+
+  // 2) El cliente dice que no.
+  if (detectNo(text)) {
+    out.replies.push(buildClosingText(new Date(now)));
+    out.nextState = 'closed';
+    return out;
+  }
+
+  // 3) El cliente quiere comprar.
+  if (detectWant(text)) {
+    const mentioned = extractPlatforms(text);
+    const platforms = mentioned.length ? mentioned : savedPlatforms;
+    out.platforms = platforms;
+    if (!platforms.length) {
+      out.replies.push('Claro que sí, ¿qué plataforma quieres? Puedes decirme el nombre o pedirme la lista de precios.');
+      out.nextState = 'browsing';
+      return out;
+    }
+    if (catalog.pago && String(catalog.pago).trim()) {
+      out.replies.push(buildBankDetailsText(catalog.pago));
+    } else {
+      out.replies.push('Claro que sí. Te mando los datos para transferir en un momento, el administrador te los compartirá por aquí.');
+      out.notifyAdmin = { kind: 'no-pago', platforms, platformKind: savedKind };
+    }
+    out.nextState = 'wants';
+    return out;
+  }
+
+  // 4) El cliente pide la lista / precios.
+  if (detectAskStock(text)) {
+    if (stockText) {
+      out.replies.push(stockText);
+      out.replies.push('¿Te interesa alguna? Dime cuál y te digo si es perfil o cuenta completa. 😊');
+    } else {
+      out.replies.push('Claro, te comparto la lista de precios en un momento. ¿Qué plataforma te interesa?');
+    }
+    out.nextState = 'browsing';
+    return out;
+  }
+
+  // 5) El cliente menciona plataformas.
+  const mentioned = extractPlatforms(text);
+  if (mentioned.length) {
+    out.platforms = mentioned;
+    const lines = [];
+    for (const key of mentioned) {
+      const saved = catalog.platforms?.[key];
+      const inStock = findInStock(catalog.stock || '', key);
+      if (saved && String(saved).trim()) lines.push(`• *${platformLabel(key)}:* ${String(saved).trim()}`);
+      else if (inStock) lines.push(`• ${inStock}`);
+      else lines.push(`• *${platformLabel(key)}*`);
+    }
+    const kind = detectKind(text);
+    if (kind) {
+      out.kind = kind;
+      lines.push(`\nPerfecto, ${mentioned.map(platformLabel).join(', ')} en *${kind}*.`);
+      lines.push(`¿Te lo aparto? Mándame *"quiero"* y te paso los datos para transferir.`);
+      out.replies.push(lines.join('\n'));
+      out.nextState = 'browsing';
+      return out;
+    }
+    lines.push(`\n¿Te interesa *perfil* o *cuenta completa*?`);
+    out.replies.push(lines.join('\n'));
+    // Recomendar combo solo una vez por conversación (o si pide otra plataforma).
+    // Solo si el admin subió precios de combos; si no, no se recomienda nada.
+    if (!comboOffered || mentioned.some((k) => !savedPlatforms.includes(k))) {
+      if (mentioned.length >= 2) {
+        const offer = buildComboOffer(mentioned, prices);
+        if (offer) out.replies.push(offer);
+      } else {
+        const rec = buildComboRecommendation(mentioned, prices);
+        if (rec) out.replies.push(rec);
+      }
+      out.comboOffered = true;
+    }
+    out.nextState = 'asked-kind';
+    return out;
+  }
+
+  // 6) El cliente responde perfil/completa a la pregunta anterior.
+  const kind = detectKind(text);
+  if (kind && savedPlatforms.length) {
+    out.kind = kind;
+    out.replies.push(`Perfecto, ${savedPlatforms.map(platformLabel).join(', ')} en *${kind}*. ¿Te lo aparto? Mándame *"quiero"* y te paso los datos para transferir.`);
+    out.nextState = 'browsing';
+    return out;
+  }
+
+  // 7) Saludo.
+  if (detectGreeting(text) || /\bhola\b/.test(t) || !state) {
+    out.replies.push(greetingReply(text, new Date(now)));
+    out.replies.push('¿Qué cuenta te interesa? Puedo mandarte la lista de precios si quieres. 😊');
+    out.nextState = 'greeted';
+    return out;
+  }
+
+  // 8) No se entendió: primero buscar en lo aprendido (responde como el
+  // admin); solo si nada se parece, la ayuda corta sin cambiar el estado.
+  const learned = findKnowledgeAnswer(text, kbEntries);
+  if (learned) {
+    out.replies.push(learned.entry.answer);
+    out.kbUsed = true;
+    out.kbId = learned.entry.id != null ? learned.entry.id : null;
+    return out;
+  }
+  out.replies.push('No te entendí, ¿me dices qué plataforma te interesa? También puedo mandarte la lista de precios. 😊');
+  return out;
+}
+
+// Formatea el transcript de una conversación con líneas numeradas (1-based)
+// para que el admin pueda borrar líneas con .borrar <número> <línea>.
+export function formatTranscript(conv) {
+  const lines = (conv?.transcript || []).map((m, i) => {
+    const who = m.role === 'client' ? 'Cliente' : m.role === 'admin' ? 'Tú' : 'Bot';
+    return `${i + 1}. ${who}: ${String(m.text || '').trim()}`;
+  });
+  if (!lines.length) return 'Sin mensajes todavía.';
+  return `💬 Conversación con ${conv.clientNumber || ''}${conv.clientName ? ` (${conv.clientName})` : ''}\n\n${lines.join('\n')}`;
+}
+
+// Lista de conversaciones del rentero para .conversaciones. El <número> que
+// se ve es el número del cliente, que es el que piden .ver y .guardar.
+export function buildConversationsList(convs) {
+  if (!convs || !convs.length) return 'No tienes conversaciones con clientes todavía.';
+  const lines = convs.map((c) => {
+    const when = c.lastMsgAt
+      ? new Date(c.lastMsgAt).toLocaleString('es-MX', { timeZone: 'America/Mexico_City', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+      : '';
+    const stateLabel = c.state === 'receipt' ? 'comprobante recibido' : c.state === 'closed' ? 'cerrada' : c.state || '';
+    return `• ${c.clientNumber}${c.clientName ? ` (${c.clientName})` : ''} — ${stateLabel}${when ? ` — ${when}` : ''}${c.savedAt ? ' — guardada' : ''}`;
+  });
+  return `💬 *Tus conversaciones*\n\n${lines.join('\n')}\n\nUsa *.ver <número>* para leer una y *.guardar <número>* para que el bot aprenda de ella.`;
+}
+
+// Lista de lo aprendido para .saber.
+export function buildKnowledgeList(entries) {
+  if (!entries || !entries.length) return 'Tu asistente todavía no ha guardado respuestas. Revisa una conversación con *.ver <número>*, borra lo que no debe aprender con *.borrar <número> <línea>* y guarda con *.guardar <número>*.';
+  const lines = entries.map((e) => {
+    const q = String(e.question || '');
+    const a = String(e.answer || '');
+    return `#${e.id} · ${q.slice(0, 80)}${q.length > 80 ? '…' : ''}\n   → ${a.slice(0, 120)}${a.length > 120 ? '…' : ''} (usada ${Number(e.useCount || 0)} veces)`;
+  });
+  return `🧠 *Lo que tu asistente ha aprendido*\n\n${lines.join('\n\n')}\n\nPara borrar algo mal aprendido usa *.olvidar <id>*.`;
+}

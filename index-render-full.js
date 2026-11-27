@@ -1,0 +1,1154 @@
+import fs from 'fs';
+import path from 'path';
+import http from 'http';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion
+} from '@whiskeysockets/baileys';
+import pino from 'pino';
+// Persistencia externa total: si hay DATABASE_URL, grupos y temporizadores
+// viven en PostgreSQL (pg-store.js / pg-timers.js); si no, se usan los
+// archivos locales (store.js / timers.js) como antes. Los imports son
+// dinámicos porque en ESM no existe el import estático condicional, y las
+// funciones de PostgreSQL son async, por eso cada llamada lleva await.
+// parseElapsedMs y formatHourClock son puras y siguen siendo síncronas.
+const USE_PG_DB = Boolean(process.env.DATABASE_URL);
+const {
+  getGroupConfig,
+  authorizeGroupFromPanel,
+  setGroupAuthorized,
+  setGroupActive,
+  setGroupPaused,
+  disconnectGroup,
+  listGroups,
+  updateGroupInfo,
+  updateGroupSetting,
+  updateGroupMessage,
+  startGroupSorteo,
+  joinGroupSorteo,
+  pickGroupWinner
+} = USE_PG_DB ? await import('./pg-store.js') : await import('./store.js');
+const {
+  parseElapsedMs,
+  formatHourClock,
+  scheduleCountdown,
+  watchCountdowns
+} = USE_PG_DB ? await import('./pg-timers.js') : await import('./timers.js');
+// Asistente privado: misma elección de persistencia (PostgreSQL en Render,
+// archivo local sin DATABASE_URL). La API es la misma en ambos módulos.
+const {
+  getOwner,
+  upsertOwner,
+  listOwners,
+  getDefaultOwner,
+  setOwnerActive,
+  setOwnerPaused,
+  setOwnerPanelActive,
+  setChatEnabled,
+  getCatalog,
+  setCatalogText,
+  defaultConversation,
+  getConversation,
+  saveConversation,
+  listConversations,
+  listAllConversations,
+  appendTranscript,
+  deleteTranscriptLine,
+  listKnowledge,
+  addKnowledge,
+  deleteKnowledge,
+  bumpKnowledgeUse,
+  watchPrivateFollowups
+} = USE_PG_DB ? await import('./pg-privado.js') : await import('./privado.js');
+import {
+  PLATFORM_ALIASES,
+  PRIVATE_ADMIN_MENU,
+  PRIVATE_ADMIN_HELP,
+  parseAdminCommand,
+  resolveOwnerForClient,
+  decideClientReply,
+  canPrivateBotReply,
+  buildClientActivatedReply,
+  buildClientNotPanelActiveReply,
+  buildClientPausedReply,
+  buildClientOffReply,
+  buildStockText,
+  buildAdminReceiptNotice,
+  extractQAPairs,
+  formatTranscript,
+  buildConversationsList,
+  buildKnowledgeList,
+  platformLabel,
+  classifyUrl,
+  extractYouTubeTitle,
+  parseCatalogHtml,
+  buildCatalogFromParsed,
+  formatUrlImportSummary,
+  buildYouTubeLinkReply
+} from './privado-logica.js';
+import { usePgAuthState } from './pg-auth.js';
+
+const PHONE_NUMBER = process.env.BOT_PHONE || '5219931813099';
+const USE_PAIRING_CODE = true;
+const PANEL_PORT = Number(process.env.PANEL_PORT || 3000);
+
+let activeSocket = null;
+let pairingRequested = false; // Solo arreglo de conexión: pedir el código una sola vez por intento.
+
+const INFO_KEYS = {
+  pago: 'pago',
+  combos: 'combos',
+  combos2: 'combos2',
+  combos3: 'combos3',
+  combos4: 'combos4',
+  combos5: 'combos5',
+  stock: 'stock',
+  documentos: 'documentos',
+  netflix: 'netflix',
+  disney: 'disney',
+  'prime video': 'prime_video',
+  hbo: 'hbo',
+  youtube: 'youtube',
+  apple: 'apple',
+  paramount: 'paramount',
+  vix: 'vix',
+  spotify: 'spotify',
+  canva: 'canva',
+  crunchyroll: 'crunchyroll',
+  diamantes: 'diamantes',
+  ficha: 'ficha',
+  maxeo: 'maxeo',
+  códigos: 'codigos',
+  codigos: 'codigos',
+  iptv: 'iptv'
+};
+
+const MENU_TEXT = `╔══════════════════════╗
+   *STREAMING BOT ⚡*
+╚══════════════════════╝
+
+*COMANDOS ADMIN*
+┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+⚡ *.abrir* — Abrir el grupo ahora
+⚡ *.abrir en [tiempo]* — Abrir al cumplir el tiempo (ej. .abrir en 10h)
+⚡ *.cerrar* — Cerrar el grupo ahora
+⚡ *.cerrar en [tiempo]* — Cerrar al cumplir el tiempo (ej. .cerrar en 1h)
+⚡ *.kick* — Eliminar usuario
+⚡ *.n* [texto] — Notificar a todos con tu mensaje
+⚡ *.bienvenida on/off* — Activar/desactivar bienvenida y despedida
+⚡ *.bienvenida* [texto] — Personalizar bienvenida ({usuario}, {grupo})
+⚡ *.expulsado* [texto] — Personalizar mensaje al expulsar ({usuario}, {grupo})
+⚡ *.despedida* [texto] — Personalizar despedida al salir ({usuario}, {grupo})
+⚡ *.antilink on/off* — Activar/desactivar antilinks
+⚡ *.kick on/off* — Activar/desactivar el comando .kick
+⚡ *.n on/off* — Activar/desactivar el comando .n
+⚡ *.pago* [info] — Personalizar método de pago
+⚡ *.combos* [info] — Personalizar combos (ej. .combos HBO + Prime $90)
+⚡ *.combos2* [info] — Personalizar combos2
+⚡ *.combos3* [info] — Personalizar combos3
+⚡ *.combos4* [info] — Personalizar combos4
+⚡ *.combos5* [info] — Personalizar combos5
+⚡ *.stock* [info] — Personalizar stock general
+⚡ *.documentos* [info] — Personalizar documentos
+⚡ *.netflix* [info] — Personalizar Netflix
+⚡ *.disney* [info] — Personalizar Disney
+⚡ *.prime video* [info] — Personalizar Prime Video
+⚡ *.hbo* [info] — Personalizar HBO
+⚡ *.youtube* [info] — Personalizar YouTube
+⚡ *.apple* [info] — Personalizar Apple
+⚡ *.paramount* [info] — Personalizar Paramount
+⚡ *.vix* [info] — Personalizar Vix
+⚡ *.spotify* [info] — Personalizar Spotify
+⚡ *.canva* [info] — Personalizar Canva
+⚡ *.crunchyroll* [info] — Personalizar Crunchyroll
+⚡ *.diamantes* [info] — Personalizar diamantes
+⚡ *.ficha* [info] — Personalizar ficha
+⚡ *.maxeo* [info] — Personalizar maxeos
+⚡ *.códigos* [info] — Personalizar códigos
+⚡ *.iptv* [info] — Personalizar IPTV
+⚡ *.sorteo* [descripción] — Abrir sorteo
+⚡ *.ganador sorteo* — Elegir ganador al azar
+
+*COMANDOS MIEMBROS*
+┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
+⚡ *.pago* — Ver método de pago
+⚡ *.combos* — Ver combos disponibles
+⚡ *.combos2* — Ver combos2 disponibles
+⚡ *.combos3* — Ver combos3 disponibles
+⚡ *.combos4* — Ver combos4 disponibles
+⚡ *.combos5* — Ver combos5 disponibles
+⚡ *.stock* — Ver stock general
+⚡ *.documentos* — Ver documentos
+⚡ *.netflix* — Ver info Netflix
+⚡ *.disney* — Ver info Disney
+⚡ *.prime video* — Ver info Prime Video
+⚡ *.hbo* — Ver info HBO
+⚡ *.youtube* — Ver info YouTube
+⚡ *.apple* — Ver info Apple
+⚡ *.paramount* — Ver info Paramount
+⚡ *.vix* — Ver info Vix
+⚡ *.spotify* — Ver info Spotify
+⚡ *.canva* — Ver info Canva
+⚡ *.crunchyroll* — Ver info Crunchyroll
+⚡ *.diamantes* — Ver info diamantes
+⚡ *.ficha* — Ver info ficha
+⚡ *.maxeo* — Ver info maxeos
+⚡ *.códigos* — Ver info códigos
+⚡ *.iptv* — Ver info IPTV
+⚡ *.entrar sorteo* — Participar en el sorteo activo
+⚡ *.bot* — Info del bot
+⚡ *.menu* — Ver este menú
+
+> _STREAMING BOT ⚡_`;
+
+function formatTemplate(template, { userNumber, groupName }) {
+  return template
+    .replace(/\{usuario\}/gi, userNumber)
+    .replace(/\{grupo\}/gi, groupName);
+}
+
+function extractText(msg) {
+  const m = msg.message;
+  if (!m) return '';
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    ''
+  ).trim();
+}
+
+function extractTargetUser(msg) {
+  const ctx = msg.message?.extendedTextMessage?.contextInfo;
+  if (ctx?.mentionedJid?.length) return ctx.mentionedJid[0];
+  if (ctx?.participant) return ctx.participant;
+  return null;
+}
+
+async function isGroupAdmin(sock, groupJid, senderJid) {
+  const metadata = await sock.groupMetadata(groupJid);
+  const participant = metadata.participants.find((p) => p.id === senderJid);
+  return participant?.admin === 'admin' || participant?.admin === 'superadmin';
+}
+
+export async function joinGroupByInvite(sock, inviteLink) {
+  const match = String(inviteLink || '').match(/chat\.whatsapp\.com\/([A-Za-z0-9]+)/);
+  if (!match) {
+    throw new Error('Enlace de invitación de WhatsApp inválido.');
+  }
+  return await sock.groupAcceptInvite(match[1]);
+}
+
+function startAdminPanelServer() {
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || '/').split('?')[0];
+
+    if (req.method === 'GET' && (urlPath === '/' || urlPath === '/panel')) {
+      const panelPath = path.resolve('./panel.html');
+      if (!fs.existsSync(panelPath)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('panel.html no encontrado');
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(fs.readFileSync(panelPath, 'utf-8'));
+    }
+
+    if (req.method === 'GET' && urlPath === '/api/groups') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ groups: await listGroups() }));
+    }
+
+    if (req.method === 'POST' && urlPath === '/api/groups/join') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          if (!activeSocket) {
+            res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'El bot aún no está conectado a WhatsApp.' }));
+          }
+          const { inviteLink, clientLabel, ownerNumber, ownerName, botName } = JSON.parse(body || '{}');
+          const groupJid = await joinGroupByInvite(activeSocket, inviteLink);
+          const cfg = await authorizeGroupFromPanel(groupJid, { inviteLink, clientLabel });
+          // Si el admin registró su número, queda como rentero del asistente
+          // privado de este grupo (independiente por rentero).
+          let owner = null;
+          if (ownerNumber) {
+            owner = await upsertOwner({ ownerNumber, ownerName: ownerName || clientLabel || '', groupJid, botName: botName || '' });
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: true, groupJid, group: cfg, owner }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: err.message || 'Error al unir el bot al grupo.' }));
+        }
+      });
+      return;
+    }
+
+    const authMatch = urlPath.match(/^\/api\/groups\/([^/]+)\/auth$/);
+    if (req.method === 'POST' && authMatch) {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        const groupJid = decodeURIComponent(authMatch[1]);
+        const { authorized } = JSON.parse(body || '{}');
+        const updated = await setGroupAuthorized(groupJid, authorized);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, group: updated }));
+      });
+      return;
+    }
+
+    // Pausar/reactivar un grupo: el bot queda en silencio pero NO se
+    // desconecta; al reactivar vuelve sin volver a vincular.
+    const pauseMatch = urlPath.match(/^\/api\/groups\/([^/]+)\/pause$/);
+    if (req.method === 'POST' && pauseMatch) {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        const groupJid = decodeURIComponent(pauseMatch[1]);
+        const { paused } = JSON.parse(body || '{}');
+        const updated = await setGroupPaused(groupJid, paused);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, group: updated }));
+      });
+      return;
+    }
+
+    // Desconectar definitivamente: el bot sale del grupo y libera el lugar
+    // para otro grupo/cliente nuevo.
+    // Cascada (v3, Rtj 2026-11-27 16:59): al desconectar el grupo también se
+    // desconecta el bot privado de ese rentero (se apaga el panel, el
+    // asistente y la pausa). Rtj puede volver a ingresar el número solo en
+    // el sub-menú de chat privado y prenderlo: entonces funciona SOLO en el
+    // chat privado y ya no en el grupo. La desconexión es en un solo
+    // sentido: desconectar el privado NO desconecta el grupo.
+    const discMatch = urlPath.match(/^\/api\/groups\/([^/]+)\/disconnect$/);
+    if (req.method === 'POST' && discMatch) {
+      const groupJid = decodeURIComponent(discMatch[1]);
+      try {
+        if (activeSocket) {
+          await activeSocket.groupParticipantsUpdate(groupJid, [activeSocket.user.id], 'remove');
+        }
+      } catch (err) {
+        console.error('Error al salir del grupo:', err?.message || err);
+      }
+      const updated = await disconnectGroup(groupJid);
+      const linkedOwners = (await listOwners()).filter((o) => o.groupJid === groupJid);
+      const disconnectedOwners = [];
+      for (const linked of linkedOwners) {
+        await setOwnerActive(linked.ownerNumber, false);
+        await setOwnerPaused(linked.ownerNumber, false);
+        await setOwnerPanelActive(linked.ownerNumber, false);
+        disconnectedOwners.push(linked.ownerNumber);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, group: updated, disconnectedOwners }));
+    }
+
+    // ---- Asistente privado (renteros) ----
+
+    if (req.method === 'GET' && urlPath === '/api/owners') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ owners: await listOwners() }));
+    }
+
+    // Registro del asistente privado: el admin pone su nombre y su número
+    // de teléfono (con el que se registró) y el enlace del grupo.
+    // panelActive (opcional, del checkbox "Activar ahora desde el panel"):
+    // si viene true, el bot privado queda prendido desde el panel; si no
+    // viene, queda apagado hasta que Rtj lo prenda en el sub-panel.
+    if (req.method === 'POST' && urlPath === '/api/owners/register') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const { ownerNumber, ownerName, groupJid, botName, panelActive } = JSON.parse(body || '{}');
+          const owner = await upsertOwner({ ownerNumber, ownerName, groupJid, botName, panelActive });
+          if (!owner) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'Número de teléfono inválido.' }));
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: true, owner }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: err.message || 'Error al registrar el asistente privado.' }));
+        }
+      });
+      return;
+    }
+
+    // Interruptor maestro del panel (v3): Prender/Apagar el bot privado de
+    // un rentero desde el sub-panel. El panel manda: sin panelActive, el
+    // comando .activar no funciona en el chat (puerta de pago).
+    const ownerPanelMatch = urlPath.match(/^\/api\/owners\/([^/]+)\/panel$/);
+    if (req.method === 'POST' && ownerPanelMatch) {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        const ownerNumber = decodeURIComponent(ownerPanelMatch[1]);
+        const { panelActive } = JSON.parse(body || '{}');
+        const updated = await setOwnerPanelActive(ownerNumber, panelActive);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, owner: updated }));
+      });
+      return;
+    }
+
+    // Pausar/reactivar el asistente privado de un rentero (silencio, sin
+    // desconectar; sirve si el cliente paga hasta una semana después).
+    const ownerPauseMatch = urlPath.match(/^\/api\/owners\/([^/]+)\/pause$/);
+    if (req.method === 'POST' && ownerPauseMatch) {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        const ownerNumber = decodeURIComponent(ownerPauseMatch[1]);
+        const { paused } = JSON.parse(body || '{}');
+        const updated = await setOwnerPaused(ownerNumber, paused);
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: true, owner: updated }));
+      });
+      return;
+    }
+
+    // Desconectar definitivamente el asistente privado de un rentero.
+    // Apaga también el interruptor maestro del panel (v3): para volver a
+    // usarlo hay que registrarlo de nuevo y prenderlo en el sub-panel.
+    // Desconectar el privado NO desconecta el grupo (la cascada es solo
+    // grupo -> privado).
+    const ownerDiscMatch = urlPath.match(/^\/api\/owners\/([^/]+)\/disconnect$/);
+    if (req.method === 'POST' && ownerDiscMatch) {
+      const ownerNumber = decodeURIComponent(ownerDiscMatch[1]);
+      await setOwnerActive(ownerNumber, false);
+      await setOwnerPaused(ownerNumber, false);
+      await setOwnerPanelActive(ownerNumber, false);
+      const updated = await getOwner(ownerNumber);
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, owner: updated }));
+    }
+
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Ruta no encontrada' }));
+  });
+
+  server.listen(PANEL_PORT, () => {
+    console.log(`🌐 Panel Streaming Bot disponible en: http://localhost:${PANEL_PORT}/panel`);
+  });
+}
+
+// ---- Asistente privado ----
+// El mismo bot, en el mismo número, también contesta en chats privados.
+// Todo es independiente POR RENTERO (número de teléfono registrado en el
+// panel): cada admin tiene su propio catálogo, sus clientes, sus
+// conversaciones y su base de conocimiento. Nada se cruza entre renteros.
+// El encendido/apagado en el chat es SOLO por comando de texto (.activar,
+// .apagar, .on, .off); no hay botones dentro de WhatsApp.
+
+// Busca de qué rentero es un cliente revisando los grupos registrados de
+// cada rentero. Solo se llama cuando el cliente no tiene conversación previa.
+async function findOwnerByGroupMembership(sock, clientNumber) {
+  const owners = await listOwners();
+  for (const owner of owners) {
+    if (!owner.active || owner.paused || !owner.groupJid) continue;
+    try {
+      const metadata = await sock.groupMetadata(owner.groupJid);
+      const found = metadata.participants.find((p) => p.id.split('@')[0] === clientNumber);
+      if (found) return owner;
+    } catch (_) {}
+  }
+  return null;
+}
+
+// Un CLIENTE manda .activar en su chat privado: pide prender el bot solo
+// en SU chat (v3, Rtj 2026-11-27 16:59). El panel manda: si el rentero no
+// está activado en el panel, no se prende nada (puerta de pago). Si el
+// panel está prendido pero el asistente está apagado o en pausa, tampoco.
+// Solo cuando todo está prendido, el chat se activa y el bot empieza a
+// responderle a ese cliente.
+async function handleClientActivation(sock, msg, clientNumber) {
+  const chatJid = msg.key.remoteJid;
+  const allConvs = await listAllConversations();
+  // Para .activar, el dueño por defecto es el primer rentero con el panel
+  // prendido (no el primer activo global): el cliente está pidiendo que lo
+  // activen, así que se busca entre los que el panel ya activó.
+  const panelOwners = (await listOwners()).filter((o) => o.panelActive && !o.paused);
+  const defaultPanelOwner = panelOwners.length ? panelOwners[0] : null;
+  const groupOwner = await findOwnerByGroupMembership(sock, clientNumber);
+  const routed = resolveOwnerForClient({
+    clientNumber,
+    conversations: allConvs,
+    groupMemberships: groupOwner ? [{ ownerNumber: groupOwner.ownerNumber, members: [clientNumber] }] : [],
+    defaultOwner: defaultPanelOwner ? defaultPanelOwner.ownerNumber : null
+  });
+  if (!routed.ownerNumber) {
+    await sock.sendMessage(chatJid, { text: buildClientNotPanelActiveReply() });
+    return;
+  }
+  const owner = await getOwner(routed.ownerNumber);
+  if (!owner || !owner.panelActive) {
+    await sock.sendMessage(chatJid, { text: buildClientNotPanelActiveReply() });
+    return;
+  }
+  if (owner.paused) {
+    await sock.sendMessage(chatJid, { text: buildClientPausedReply() });
+    return;
+  }
+  if (!owner.active) {
+    await sock.sendMessage(chatJid, { text: buildClientOffReply() });
+    return;
+  }
+  await setChatEnabled(owner.ownerNumber, clientNumber, true);
+  await sock.sendMessage(chatJid, { text: buildClientActivatedReply() });
+}
+
+async function handlePrivateMessage(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  const clientNumber = chatJid.split('@')[0];
+  const body = extractText(msg);
+  const hasImage = Boolean(msg.message?.imageMessage);
+  if (!body && !hasImage) return;
+
+  // El admin (rentero registrado) usa comandos de texto en privado.
+  const ownerRec = await getOwner(clientNumber);
+  const isOwner = Boolean(ownerRec);
+  const parsed = body.startsWith('.') ? parseAdminCommand(body) : null;
+
+  if (isOwner && parsed) {
+    await handlePrivateAdminCommand(sock, msg, clientNumber, parsed);
+    return;
+  }
+
+  // Un CLIENTE (no rentero) manda .activar en su chat: pide prender el bot
+  // en SU chat. Solo funciona si Rtj ya activó ese rentero en el panel
+  // (el panel manda, v3): si no, no se prende nada.
+  if (!isOwner && parsed && parsed.cmd === 'activar') {
+    await handleClientActivation(sock, msg, clientNumber);
+    return;
+  }
+
+  if (!isOwner && parsed && ['apagar', 'ayuda'].includes(parsed.cmd)) {
+    await sock.sendMessage(chatJid, {
+      text: '⛔ Este comando es solo para el administrador del bot. Si eres cliente, escríbeme tu pregunta y te ayudo con mucho gusto. 😊'
+    });
+    return;
+  }
+
+  // ---- Flujo del cliente ----
+  const allConvs = await listAllConversations();
+  const defaultOwner = await getDefaultOwner();
+  const groupOwner = await findOwnerByGroupMembership(sock, clientNumber);
+  const routed = resolveOwnerForClient({
+    clientNumber,
+    conversations: allConvs,
+    groupMemberships: groupOwner ? [{ ownerNumber: groupOwner.ownerNumber, members: [clientNumber] }] : [],
+    defaultOwner: defaultOwner ? defaultOwner.ownerNumber : null
+  });
+  if (!routed.ownerNumber) {
+    await sock.sendMessage(chatJid, { text: '⚠️ Este asistente todavía no está activo. El administrador debe activarlo primero.' });
+    return;
+  }
+  const owner = await getOwner(routed.ownerNumber);
+  const conv = (await getConversation(owner?.ownerNumber || routed.ownerNumber, clientNumber)) || defaultConversation(routed.ownerNumber, clientNumber, msg.pushName || '');
+  // El panel manda (v3): sin panelActive, sin asistente prendido, en pausa
+  // o con el chat apagado por el admin, el bot no responde (en silencio).
+  const gate = canPrivateBotReply({ owner, conv });
+  if (!gate.ok) return;
+
+  const catalog = await getCatalog(owner.ownerNumber);
+  const kbEntries = await listKnowledge(owner.ownerNumber);
+
+  if (body) await appendTranscript(owner.ownerNumber, clientNumber, 'client', body);
+  else if (hasImage) await appendTranscript(owner.ownerNumber, clientNumber, 'client', '[imagen]');
+
+  const result = decideClientReply({ text: body, hasImage, conv, catalog, kbEntries, now: Date.now() });
+  for (const reply of result.replies) {
+    await sock.sendMessage(chatJid, { text: reply });
+    await appendTranscript(owner.ownerNumber, clientNumber, 'bot', reply);
+  }
+  if (result.kbUsed && result.kbId != null) await bumpKnowledgeUse(owner.ownerNumber, result.kbId);
+  if (result.notifyAdmin) {
+    const notice = result.notifyAdmin.kind === 'receipt'
+      ? buildAdminReceiptNotice(conv.clientName || '', clientNumber, result.platforms, result.kind)
+      : `⚠️ Un cliente (${clientNumber}) quiere comprar ${result.platforms.map(platformLabel).join(', ') || 'una cuenta'} pero no tienes datos de pago configurados. Configúralos con *.pago [info]* en este chat.`;
+    await sock.sendMessage(`${owner.ownerNumber}@s.whatsapp.net`, { text: notice });
+  }
+  await saveConversation(owner.ownerNumber, {
+    ...conv,
+    state: result.nextState,
+    platforms: result.platforms,
+    kind: result.kind,
+    comboOffered: result.comboOffered,
+    clientName: conv.clientName || msg.pushName || ''
+  });
+}
+
+// Comandos del admin en privado: .activar/.apagar (.on/.off), .stock,
+// .pago, .combos, .<plataforma>, .menu, .info y los de aprendizaje
+// (.conversaciones, .ver, .borrar, .responder, .guardar, .saber, .olvidar).
+async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
+  const chatJid = msg.key.remoteJid;
+  const { cmd, arg, platformKey } = parsed;
+  const owner = await getOwner(ownerNumber);
+
+  // .activar / .apagar (v3, Rtj 2026-11-27 16:59):
+  //  - Sin número: prender/apagar el asistente completo. El panel manda:
+  //    sin panelActive, .activar NO funciona (puerta de pago).
+  //  - Con número (.activar <número> / .apagar <número>): prender/apagar
+  //    el bot SOLO en el chat de ese cliente (por ejemplo, si no va a
+  //    comprar). Apagar un chat no necesita el panel; prenderlo sí.
+  if (cmd === 'activar') {
+    const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
+    if (target) {
+      if (!owner.panelActive) {
+        await sock.sendMessage(chatJid, { text: '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que .activar funcione.' });
+        return;
+      }
+      await setChatEnabled(ownerNumber, target, true);
+      const warn = owner.active ? '' : '\n\n⚠️ Ojo: tu asistente está apagado en general. Mándame *.activar* (sin número) para prenderlo.';
+      await sock.sendMessage(chatJid, { text: `✅ El bot vuelve a contestar en el chat de ${target}.${warn}` });
+      return;
+    }
+    if (!owner.panelActive) {
+      await sock.sendMessage(chatJid, { text: '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que .activar funcione.' });
+      return;
+    }
+    await setOwnerActive(ownerNumber, true);
+    await setOwnerPaused(ownerNumber, false);
+    await sock.sendMessage(chatJid, { text: '✅ Tu asistente privado está *activo*. Ya puede atender a tus clientes en privado.' });
+    return;
+  }
+  if (cmd === 'apagar') {
+    const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
+    if (target) {
+      await setChatEnabled(ownerNumber, target, false);
+      await sock.sendMessage(chatJid, { text: `⏸️ El bot ya no contestará en el chat de ${target} hasta que lo vuelvas a activar con *.activar ${target}*.` });
+      return;
+    }
+    await setOwnerActive(ownerNumber, false);
+    await sock.sendMessage(chatJid, { text: '⏸️ Tu asistente privado está *apagado*. No contestará en privado hasta que lo prendas con *.activar*.' });
+    return;
+  }
+  if (cmd === 'menu') {
+    await sock.sendMessage(chatJid, { text: PRIVATE_ADMIN_MENU });
+    return;
+  }
+  // .ayuda — ayuda corta del admin (Rtj 2026-11-27 17:04): explica cómo
+  // funciona cada comando (.stock, .combos, .guardar, .url, .activar,
+  // .apagar) y cómo usarlo. Solo para el admin: el cliente nunca ve un
+  // menú de comandos y .ayuda no se le muestra.
+  if (cmd === 'ayuda') {
+    await sock.sendMessage(chatJid, { text: PRIVATE_ADMIN_HELP });
+    return;
+  }
+  if (cmd === 'info') {
+    const catalog = await getCatalog(ownerNumber);
+    const convs = await listConversations(ownerNumber);
+    const kb = await listKnowledge(ownerNumber);
+    const disabledChats = convs.filter((c) => c.chatEnabled === false).length;
+    await sock.sendMessage(chatJid, {
+      text: `🤖 *Tu asistente privado*\n\nPanel: ${owner.panelActive ? '✅ Activado' : '⛔ No activado desde el panel'}\nEstado: ${owner.active ? '✅ Activo' : '⏸️ Apagado'}${owner.paused ? ' (en pausa)' : ''}\nClientes en conversación: ${convs.length}${disabledChats ? ` (${disabledChats} chat${disabledChats === 1 ? '' : 's'} apagado${disabledChats === 1 ? '' : 's'})` : ''}\nRespuestas aprendidas: ${kb.length}\nStock: ${catalog.stock ? 'configurado' : 'sin configurar'}\nDatos de pago: ${catalog.pago ? 'configurados' : 'sin configurar'}`
+    });
+    return;
+  }
+  if (cmd === 'stock' || cmd === 'pago' || cmd === 'combos') {
+    if (!arg) {
+      const catalog = await getCatalog(ownerNumber);
+      const val = catalog[cmd];
+      await sock.sendMessage(chatJid, { text: val && String(val).trim() ? `⚡ *${cmd.toUpperCase()}*\n\n${val}` : `⚠️ Todavía no tienes *${cmd}* configurado. Mándame *.${cmd} [info]* para guardarlo.` });
+      return;
+    }
+    await setCatalogText(ownerNumber, cmd, arg);
+    await sock.sendMessage(chatJid, { text: `✅ Guardado *${cmd}* para tu asistente privado.` });
+    return;
+  }
+  if (cmd === 'platform') {
+    if (!arg) {
+      const catalog = await getCatalog(ownerNumber);
+      const val = catalog.platforms?.[platformKey];
+      await sock.sendMessage(chatJid, { text: val && String(val).trim() ? `⚡ *${platformLabel(platformKey).toUpperCase()}*\n\n${val}` : `⚠️ Todavía no tienes precio para *${platformLabel(platformKey)}*. Mándame *.${platformKey} [info]* para guardarlo.` });
+      return;
+    }
+    await setCatalogText(ownerNumber, platformKey, arg);
+    await sock.sendMessage(chatJid, { text: `✅ Guardado *${platformLabel(platformKey)}* para tu asistente privado.` });
+    return;
+  }
+  // .url [espacio] [URL] — comando OCULTO, solo para el admin: NO aparece
+  // en ningún menú ni ayuda. Lee la URL y carga la información en el
+  // catálogo de ESTE rentero (nada se cruza con otros renteros):
+  // catálogo de Neocities -> actualiza stock, combos y precios por
+  // plataforma; enlace de YouTube -> lo reconoce como video y responde con
+  // el enlace. Solo LEE la URL: no modifica Neocities ni ninguna página.
+  if (cmd === 'url') {
+    const target = String(arg || '').trim().split(/\s+/)[0];
+    if (!target) {
+      await sock.sendMessage(chatJid, { text: '⚠️ Usa *.url [enlace]*. Ejemplo: *.url https://streaming824.neocities.org* para cargar los precios de tu catálogo.' });
+      return;
+    }
+    const cls = classifyUrl(target);
+    if (cls.kind === 'invalid') {
+      await sock.sendMessage(chatJid, { text: '⚠️ Esa no es una URL válida. Mándame el enlace completo, empezando con https://' });
+      return;
+    }
+    if (cls.kind === 'youtube') {
+      // Solo reconoce el video y pasa el enlace: en WhatsApp el bot no
+      // puede poner un reproductor dentro del chat.
+      let title = null;
+      try {
+        const res = await fetch(target, { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36' } });
+        if (res.ok) title = extractYouTubeTitle(await res.text());
+      } catch (_) {}
+      await sock.sendMessage(chatJid, { text: buildYouTubeLinkReply(target, title) });
+      return;
+    }
+    try {
+      const res = await fetch(target, { signal: AbortSignal.timeout(20000), headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const parsed = parseCatalogHtml(await res.text());
+      if (!parsed.profiles.length && !parsed.accounts.length && !parsed.combos.length && !parsed.procedures.length && !parsed.genericLines.length) {
+        await sock.sendMessage(chatJid, { text: formatUrlImportSummary(parsed, target) });
+        return;
+      }
+      const built = buildCatalogFromParsed(parsed);
+      await setCatalogText(ownerNumber, 'stock', built.stock);
+      if (built.combos) await setCatalogText(ownerNumber, 'combos', built.combos);
+      for (const [key, val] of Object.entries(built.platforms)) {
+        await setCatalogText(ownerNumber, key, val);
+      }
+      await sock.sendMessage(chatJid, { text: formatUrlImportSummary(parsed, target) });
+    } catch (err) {
+      await sock.sendMessage(chatJid, { text: `❌ No pude leer esa URL (${err?.message || 'error de conexión'}). Revisa el enlace e inténtalo de nuevo.` });
+    }
+    return;
+  }
+  if (cmd === 'conversaciones') {
+    const convs = await listConversations(ownerNumber);
+    await sock.sendMessage(chatJid, { text: buildConversationsList(convs) });
+    return;
+  }
+  if (cmd === 'ver') {
+    const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
+    const conv = target ? await getConversation(ownerNumber, target) : null;
+    if (!conv) {
+      await sock.sendMessage(chatJid, { text: '❌ No encontré una conversación con ese número. Usa *.conversaciones* para ver la lista.' });
+      return;
+    }
+    await sock.sendMessage(chatJid, { text: formatTranscript(conv) });
+    return;
+  }
+  if (cmd === 'borrar') {
+    const parts = String(arg || '').split(/\s+/);
+    const target = (parts[0] || '').replace(/\D/g, '');
+    const spec = parts.slice(1).join(' ');
+    const ok = target && spec ? await deleteTranscriptLine(ownerNumber, target, spec) : false;
+    await sock.sendMessage(chatJid, { text: ok ? `✅ Borré la línea ${spec} de la conversación con ${target}. Eso ya no lo aprenderá el bot.` : '⚠️ Usa *.borrar <número> <línea>* o *.borrar <número> <desde>-<hasta>*. Ejemplo: *.borrar 521234567890 3* o *.borrar 521234567890 2-4*.' });
+    return;
+  }
+  if (cmd === 'responder') {
+    const parts = String(arg || '').split(/\s+/);
+    const target = (parts[0] || '').replace(/\D/g, '');
+    const text = parts.slice(1).join(' ').trim();
+    if (!target || !text) {
+      await sock.sendMessage(chatJid, { text: '⚠️ Usa *.responder <número> <mensaje>*. Ejemplo: *.responder 521234567890 Claro, te lo mando en unos minutos.*' });
+      return;
+    }
+    await sock.sendMessage(`${target}@s.whatsapp.net`, { text });
+    await appendTranscript(ownerNumber, target, 'admin', text);
+    await sock.sendMessage(chatJid, { text: `✅ Le mandé tu mensaje a ${target}.` });
+    return;
+  }
+  if (cmd === 'guardar') {
+    const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
+    const conv = target ? await getConversation(ownerNumber, target) : null;
+    if (!conv) {
+      await sock.sendMessage(chatJid, { text: '❌ No encontré una conversación con ese número. Usa *.conversaciones* para ver la lista.' });
+      return;
+    }
+    const pairs = extractQAPairs(conv.transcript || []);
+    let saved = 0;
+    for (const p of pairs) {
+      const entry = await addKnowledge(ownerNumber, p.question, p.answer);
+      if (entry) saved++;
+    }
+    await saveConversation(ownerNumber, { ...conv, savedAt: Date.now() });
+    await sock.sendMessage(chatJid, {
+      text: saved
+        ? `✅ Guardé ${saved} respuesta${saved === 1 ? '' : 's'} de la conversación con ${target}. Tu asistente ya responde así a los siguientes clientes.`
+        : '⚠️ No encontré pares de pregunta y respuesta para guardar en esa conversación.'
+    });
+    return;
+  }
+  if (cmd === 'saber') {
+    const kb = await listKnowledge(ownerNumber);
+    await sock.sendMessage(chatJid, { text: buildKnowledgeList(kb) });
+    return;
+  }
+  if (cmd === 'olvidar') {
+    const id = String(arg || '').split(/\s+/)[0];
+    const ok = id ? await deleteKnowledge(ownerNumber, id) : false;
+    await sock.sendMessage(chatJid, { text: ok ? `✅ Olvidé la respuesta #${id}.` : '⚠️ Usa *.olvidar <id>*. El id lo ves con *.saber*.' });
+    return;
+  }
+  await sock.sendMessage(chatJid, { text: '⚠️ Comando no reconocido. Escribe *.menu* para ver los comandos de tu asistente privado.' });
+}
+
+async function startBot() {
+  // Persistencia externa: si hay DATABASE_URL la sesión vive en PostgreSQL
+  // (tabla wa_auth, pg-auth.js); si no, se usa ./auth_info como antes.
+  const { state, saveCreds } = process.env.DATABASE_URL
+    ? await usePgAuthState()
+    : await useMultiFileAuthState('./auth_info');
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    logger: pino({ level: 'silent' }),
+    auth: state,
+    browser: ['Ubuntu', 'Chrome', '120.0.0']
+  });
+
+  activeSocket = sock;
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+    // Solo arreglo de conexión: pedir el código cuando WhatsApp ya abrió el socket
+    // (llega el qr) y solo una vez por intento, no con un temporizador fijo.
+    if (qr && USE_PAIRING_CODE && !sock.authState.creds.registered && !pairingRequested) {
+      pairingRequested = true;
+      try {
+        const code = await sock.requestPairingCode(PHONE_NUMBER);
+        console.log(`\n🔑 Código de vinculación para ${PHONE_NUMBER}: ${code}\n`);
+      } catch (err) {
+        pairingRequested = false;
+        console.error('Error al solicitar código de vinculación:', err?.message || err);
+      }
+    }
+    if (connection === 'open') {
+      console.log('✅ STREAMING BOT conectado y listo.');
+      watchCountdowns(sock);
+      watchPrivateFollowups(sock);
+    } else if (connection === 'close') {
+      const statusCode = lastDisconnect?.error?.output?.statusCode;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      // Solo arreglo de conexión: mostrar el motivo real del cierre para poder diagnosticarlo.
+      console.log('Conexión cerrada. Motivo:', lastDisconnect?.error?.message || 'sin detalle', '| Código:', statusCode, '| Reconectar:', shouldReconnect);
+      if (shouldReconnect) {
+        // Solo arreglo de conexión: esperar 5 segundos antes de reintentar, para no entrar en ciclo inmediato.
+        setTimeout(() => startBot(), 5000);
+      }
+    }
+  });
+
+  sock.ev.on('group-participants.update', async (event) => {
+    const groupJid = event.id;
+    const cfg = await getGroupConfig(groupJid);
+    if (!cfg.authorized || !cfg.active || cfg.paused || !cfg.settings.bienvenida) return;
+
+    let groupName = 'este grupo';
+    try {
+      const metadata = await sock.groupMetadata(groupJid);
+      groupName = metadata.subject || groupName;
+    } catch (_) {}
+
+    for (const userJid of event.participants) {
+      const userNumber = userJid.split('@')[0];
+      if (event.action === 'add') {
+        const text = formatTemplate(cfg.messages.welcomeMsg, { userNumber, groupName });
+        await sock.sendMessage(groupJid, { text, mentions: [userJid] });
+      } else if (event.action === 'remove') {
+        const wasKicked = event.author && event.author !== userJid;
+        const template = wasKicked ? cfg.messages.kickMsg : cfg.messages.leaveMsg;
+        const text = formatTemplate(template, { userNumber, groupName });
+        await sock.sendMessage(groupJid, { text, mentions: [userJid] });
+      }
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify') return;
+
+    for (const msg of messages) {
+      if (!msg.message || msg.key.fromMe) continue;
+
+      const chatJid = msg.key.remoteJid;
+      // Chats privados: los atiende el asistente privado (antes se ignoraban).
+      if (!chatJid.endsWith('@g.us')) {
+        if (chatJid.endsWith('@s.whatsapp.net')) {
+          await handlePrivateMessage(sock, msg);
+        }
+        continue;
+      }
+
+      const senderJid = msg.key.participant || chatJid;
+      const body = extractText(msg);
+      if (!body || !body.startsWith('.')) continue;
+
+      const cfg = await getGroupConfig(chatJid);
+      const lowerBody = body.toLowerCase();
+
+      if (lowerBody === '.activar') {
+        if (!cfg.authorized) {
+          await sock.sendMessage(chatJid, {
+            text: '⛔ Este grupo no tiene licencia registrada en el panel. Para activarlo debes contratar el servicio y registrar el enlace de este grupo.'
+          });
+          continue;
+        }
+        await setGroupActive(chatJid, true);
+        await sock.sendMessage(chatJid, {
+          text: '✅ *STREAMING BOT* activado en este grupo. Escribe *.menu* para ver los comandos disponibles.'
+        });
+        continue;
+      }
+
+      if (!cfg.authorized || !cfg.active || cfg.paused) {
+        continue;
+      }
+
+      if (
+        cfg.settings.antilink &&
+        /(https?:\/\/|chat\.whatsapp\.com\/|t\.me\/|discord\.gg\/)/i.test(body)
+      ) {
+        const admin = await isGroupAdmin(sock, chatJid, senderJid);
+        if (!admin) {
+          await sock.sendMessage(chatJid, { delete: msg.key });
+          await sock.sendMessage(chatJid, {
+            text: `🚫 @${senderJid.split('@')[0]}, los enlaces no están permitidos en este grupo.`,
+            mentions: [senderJid]
+          });
+          continue;
+        }
+      }
+
+      const withoutDot = body.slice(1).trim();
+      const firstWord = withoutDot.split(/\s+/)[0].toLowerCase();
+      const restText = withoutDot.slice(firstWord.length).trim();
+
+      if (lowerBody === '.menu') {
+        await sock.sendMessage(chatJid, { text: MENU_TEXT });
+        continue;
+      }
+
+      if (lowerBody === '.bot') {
+        await sock.sendMessage(chatJid, {
+          text: '⚡ *STREAMING BOT* activo y operando de forma independiente en este grupo.'
+        });
+        continue;
+      }
+
+      if (lowerBody === '.entrar sorteo') {
+        const res = await joinGroupSorteo(chatJid, senderJid);
+        if (!res.ok && res.reason === 'inactive') {
+          await sock.sendMessage(chatJid, { text: '❌ No hay ningún sorteo activo en este grupo.' });
+        } else if (!res.ok && res.reason === 'duplicate') {
+          await sock.sendMessage(chatJid, {
+            text: `⚠️ @${senderJid.split('@')[0]}, ya estás participando en el sorteo.`,
+            mentions: [senderJid]
+          });
+        } else {
+          await sock.sendMessage(chatJid, {
+            text: `🎉 @${senderJid.split('@')[0]} entró al sorteo (Participantes: ${res.total}).`,
+            mentions: [senderJid]
+          });
+        }
+        continue;
+      }
+
+      const matchedInfoKey = Object.keys(INFO_KEYS)
+        .sort((a, b) => b.length - a.length)
+        .find((cmd) => withoutDot.toLowerCase() === cmd || withoutDot.toLowerCase().startsWith(cmd + ' '));
+
+      if (matchedInfoKey) {
+        const storeKey = INFO_KEYS[matchedInfoKey];
+        const argText = withoutDot.slice(matchedInfoKey.length).trim();
+
+        if (argText) {
+          if (!(await isGroupAdmin(sock, chatJid, senderJid))) {
+            await sock.sendMessage(chatJid, { text: '⛔ Solo los administradores pueden personalizar esta información.' });
+            continue;
+          }
+          await updateGroupInfo(chatJid, storeKey, argText);
+          await sock.sendMessage(chatJid, {
+            text: `✅ Personalizado *${matchedInfoKey}* para este grupo.`
+          });
+        } else {
+          await sock.sendMessage(chatJid, {
+            text: `⚡ *${matchedInfoKey.toUpperCase()}*\n\n${cfg.info[storeKey]}`
+          });
+        }
+        continue;
+      }
+
+      if (
+        [
+          'abrir',
+          'cerrar',
+          'kick',
+          'n',
+          'bienvenida',
+          'expulsado',
+          'despedida',
+          'antilink',
+          'sorteo',
+          'ganador'
+        ].includes(firstWord)
+      ) {
+        if (!(await isGroupAdmin(sock, chatJid, senderJid))) {
+          await sock.sendMessage(chatJid, { text: '⛔ Este comando es exclusivo para administradores del grupo.' });
+          continue;
+        }
+
+        if (firstWord === 'abrir') {
+          if (!restText) {
+            await sock.groupSettingUpdate(chatJid, 'not_announcement');
+            await sock.sendMessage(chatJid, { text: '🔓 El grupo se abrió ahora mismo.' });
+          } else {
+            const matchEn = restText.match(/^en\s+(.+)$/i);
+            const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
+            if (!ms) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Usa *.abrir* para abrir ya, o *.abrir en 10h* / *.abrir en 5m* para iniciar el temporizador.'
+              });
+              continue;
+            }
+            const label = matchEn[1].trim();
+            const targetTime = await scheduleCountdown(chatJid, 'open', ms, label);
+            await sock.sendMessage(chatJid, {
+              text: `⏳ Temporizador iniciado: el grupo se abrirá en *${label}* (a las *${formatHourClock(targetTime)}*).`
+            });
+          }
+        } else if (firstWord === 'cerrar') {
+          if (!restText) {
+            await sock.groupSettingUpdate(chatJid, 'announcement');
+            await sock.sendMessage(chatJid, { text: '🔒 El grupo se cerró ahora mismo.' });
+          } else {
+            const matchEn = restText.match(/^en\s+(.+)$/i);
+            const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
+            if (!ms) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Usa *.cerrar* para cerrar ya, o *.cerrar en 1h* / *.cerrar en 1m* para iniciar el temporizador.'
+              });
+              continue;
+            }
+            const label = matchEn[1].trim();
+            const targetTime = await scheduleCountdown(chatJid, 'close', ms, label);
+            await sock.sendMessage(chatJid, {
+              text: `⏳ Temporizador iniciado: el grupo se cerrará en *${label}* (a las *${formatHourClock(targetTime)}*).`
+            });
+          }
+        } else if (firstWord === 'kick') {
+          const modeArg = restText.toLowerCase();
+          if (modeArg === 'on' || modeArg === 'off') {
+            await updateGroupSetting(chatJid, 'kickEnabled', modeArg === 'on');
+            await sock.sendMessage(chatJid, { text: `⚙️ Comando *.kick* ahora está *${modeArg.toUpperCase()}*.` });
+            continue;
+          }
+          if (!cfg.settings.kickEnabled) {
+            await sock.sendMessage(chatJid, { text: '⚠️ El comando *.kick* está desactivado en este grupo.' });
+            continue;
+          }
+          const target = extractTargetUser(msg);
+          if (!target) {
+            await sock.sendMessage(chatJid, { text: '⚠️ Menciona o responde al mensaje del usuario que deseas eliminar.' });
+            continue;
+          }
+          await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
+        } else if (firstWord === 'n') {
+          const modeArg = restText.toLowerCase();
+          if (modeArg === 'on' || modeArg === 'off') {
+            await updateGroupSetting(chatJid, 'nEnabled', modeArg === 'on');
+            await sock.sendMessage(chatJid, { text: `⚙️ Comando *.n* ahora está *${modeArg.toUpperCase()}*.` });
+            continue;
+          }
+          if (!cfg.settings.nEnabled) {
+            await sock.sendMessage(chatJid, { text: '⚠️ El comando *.n* está desactivado en este grupo.' });
+            continue;
+          }
+          if (!restText) {
+            await sock.sendMessage(chatJid, { text: '⚠️ Escribe el mensaje a notificar. Ejemplo: *.n Ofertas disponibles*' });
+            continue;
+          }
+          const metadata = await sock.groupMetadata(chatJid);
+          const mentions = metadata.participants.map((p) => p.id);
+          await sock.sendMessage(chatJid, {
+            text: `📢 *AVISO GENERAL*\n\n${restText}`,
+            mentions
+          });
+        } else if (firstWord === 'bienvenida') {
+          if (!restText) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Usa *.bienvenida on/off* o *.bienvenida [texto]*.\nEjemplo: *.bienvenida Bienvenido a {grupo}, @{usuario}!*'
+            });
+            continue;
+          }
+          const lowerArg = restText.toLowerCase();
+          if (lowerArg === 'on' || lowerArg === 'off') {
+            await updateGroupSetting(chatJid, 'bienvenida', lowerArg === 'on');
+            await sock.sendMessage(chatJid, {
+              text: `⚡ Bienvenida/despedida/expulsión: *${lowerArg.toUpperCase()}*.`
+            });
+          } else {
+            await updateGroupMessage(chatJid, 'welcomeMsg', restText);
+            await sock.sendMessage(chatJid, {
+              text: `✅ Mensaje de bienvenida personalizado para este grupo:\n\n${restText}`
+            });
+          }
+        } else if (firstWord === 'expulsado') {
+          if (!restText) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Escribe el mensaje cuando expulsan a alguien. Ejemplo: *.expulsado @{usuario} fue eliminado de {grupo}.*'
+            });
+            continue;
+          }
+          await updateGroupMessage(chatJid, 'kickMsg', restText);
+          await sock.sendMessage(chatJid, {
+            text: `✅ Mensaje de expulsión personalizado para este grupo:\n\n${restText}`
+          });
+        } else if (firstWord === 'despedida') {
+          if (!restText) {
+            await sock.sendMessage(chatJid, {
+              text: '⚠️ Escribe el mensaje cuando alguien sale por su cuenta. Ejemplo: *.despedida @{usuario} salió de {grupo}, que tenga mejor suerte.*'
+            });
+            continue;
+          }
+          await updateGroupMessage(chatJid, 'leaveMsg', restText);
+          await sock.sendMessage(chatJid, {
+            text: `✅ Mensaje de despedida personalizado para este grupo:\n\n${restText}`
+          });
+        } else if (firstWord === 'antilink') {
+          const stateArg = restText.toLowerCase();
+          if (stateArg !== 'on' && stateArg !== 'off') {
+            await sock.sendMessage(chatJid, { text: '⚠️ Usa *.antilink on* o *.antilink off*.' });
+            continue;
+          }
+          await updateGroupSetting(chatJid, 'antilink', stateArg === 'on');
+          await sock.sendMessage(chatJid, {
+            text: `🛡️ Antilink en este grupo: *${stateArg.toUpperCase()}*.`
+          });
+        } else if (firstWord === 'sorteo') {
+          await startGroupSorteo(chatJid, restText);
+          await sock.sendMessage(chatJid, {
+            text: `🎁 *¡SORTEO ABIERTO!*\n${restText || 'Participa ahora'}\n\nEscribe *.entrar sorteo* para anotarte.`
+          });
+        } else if (firstWord === 'ganador' && restText.toLowerCase().startsWith('sorteo')) {
+          const result = await pickGroupWinner(chatJid);
+          if (!result) {
+            await sock.sendMessage(chatJid, { text: '❌ No hay participantes registrados en el sorteo.' });
+          } else {
+            await sock.sendMessage(chatJid, {
+              text: `🏆 *¡GANADOR DEL SORTEO!*\n\n🎉 @${result.winner.split('@')[0]}\n📋 Sorteo: ${result.description}\n👥 Total de participantes: ${result.total}`,
+              mentions: [result.winner]
+            });
+          }
+        }
+      }
+    }
+  });
+}
+
+startAdminPanelServer();
+startBot();

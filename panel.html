@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Panel Streaming Bot</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0d0d14; color: #f4f4f8; margin: 0; padding: 24px; }
+    .container { max-width: 760px; margin: 0 auto; }
+    h1 { color: #a855f7; margin-bottom: 8px; }
+    .card { background: #161622; border: 1px solid #2b2b3d; border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+    input { width: 100%; padding: 10px; margin: 8px 0 14px; border-radius: 8px; border: 1px solid #35354a; background: #0f0f18; color: #fff; box-sizing: border-box; }
+    button { background: #9333ea; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; }
+    button:hover { background: #7e22ce; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #334155; }
+    button.secondary:hover { background: #475569; }
+    /* Layout del panel v4 (Rtj 2026-11-27 17:09): ordenado y sin
+       conflictos entre botones, accesible con lector de pantalla.
+       Arriba: solo el formulario de registro (nombre, teléfono, enlace
+       y botón de aprobar grupo); sin botones de desconectar ni de pausa
+       en esa zona. El botón de Menú / Panel privado va a un lado del
+       botón de aprobar grupo (lateral izquierdo). Abajo: lista vertical
+       de grupos (uno debajo del otro, como escalerita); en cada fila,
+       al final en el lateral derecho, dos botones apilados: arriba
+       Desconectar definitivamente, abajo el botón Pausa/Activar (un
+       solo botón que cambia de nombre y de color: activo dice "Pausa",
+       pausado dice "Activar"). */
+    .form-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .groups-ul { list-style: none; margin: 0; padding: 0; }
+    .owners-ul { list-style: none; margin: 0; padding: 0; }
+    .group-item { padding: 12px 0; border-bottom: 1px solid #262636; }
+    .group-item:last-child { border-bottom: none; }
+    .group-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+    .group-info { flex: 1; min-width: 0; }
+    .group-side { display: flex; flex-direction: column; gap: 8px; flex-shrink: 0; }
+    .group-auth { margin-top: 10px; }
+    .btn-pause { background: #b45309; }
+    .btn-pause:hover { background: #92400e; }
+    .btn-activate { background: #16a34a; }
+    .btn-activate:hover { background: #15803d; }
+    .badge { padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: bold; }
+    .ok { background: #14532d; color: #4ade80; }
+    .no { background: #7f1d1d; color: #fca5a5; }
+    .phone { font-size: 15px; font-weight: 600; }
+    /* Modal del panel privado (v3, se mantiene en v4): se abre con el
+       botón "Bots de chat privado" a un lado del botón de aprobar grupo.
+       Mitad de pantalla en escritorio, pantalla completa en móvil, con
+       botón Cerrar. */
+    .modal-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.75); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; box-sizing: border-box; }
+    .modal-overlay[hidden] { display: none; }
+    .modal-box { background: #161622; border: 1px solid #2b2b3d; border-radius: 12px; padding: 20px; max-width: 640px; width: 100%; max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    @media (max-width: 640px) {
+      .modal-overlay { padding: 0; }
+      .modal-box { max-width: 100%; max-height: 100vh; border-radius: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Panel Admin — Streaming Bot</h1>
+    <p>Registra enlaces de grupos para unir y autorizar el bot automáticamente.</p>
+
+    <div class="card">
+      <h3>Unir bot a un grupo nuevo</h3>
+      <label for="clientLabel">Nombre del grupo o del dueño</label>
+      <input id="clientLabel" aria-label="Nombre del grupo o del dueño" placeholder="Ingresa el nombre del grupo o del dueño" />
+      <label for="inviteLink">Enlace del grupo de WhatsApp</label>
+      <input id="inviteLink" aria-label="Enlace del grupo de WhatsApp" placeholder="Ingresa la URL del grupo de WhatsApp, https://chat.whatsapp.com/..." />
+      <label for="ownerName">Nombre del administrador (opcional, para su asistente privado)</label>
+      <input id="ownerName" aria-label="Nombre del administrador" placeholder="Nombre de quien renta el bot" />
+      <label for="ownerNumber">Teléfono del administrador (opcional, para su asistente privado)</label>
+      <input id="ownerNumber" aria-label="Teléfono del administrador" placeholder="Ej. 529934076547" />
+      <label for="botName">Nombre del bot privado (opcional)</label>
+      <input id="botName" aria-label="Nombre del bot privado" placeholder="Ej. Asistente de Rtj" />
+      <div class="form-actions">
+        <button onclick="joinGroup()" aria-label="Unir y autorizar el bot en el grupo">Unir y Autorizar Grupo</button>
+        <button class="secondary" onclick="openPrivModal()" aria-label="Abrir panel de bots de chat privado">Bots de chat privado</button>
+      </div>
+      <p id="statusMsg" aria-live="polite"></p>
+    </div>
+
+    <div class="card">
+      <h3>Grupos Registrados</h3>
+      <div id="groupsList">Cargando...</div>
+      <p id="groupsMsg" aria-live="polite"></p>
+    </div>
+  </div>
+
+  <!-- Modal: panel de bots de chat privado -->
+  <div id="privModal" class="modal-overlay" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="privModalTitle">
+      <div class="modal-head">
+        <h3 id="privModalTitle">Bots de chat privado</h3>
+        <button class="secondary" onclick="closePrivModal()" aria-label="Cerrar panel de bots de chat privado">✕ Cerrar</button>
+      </div>
+      <p>Registra el asistente privado de un rentero: el bot también contestará en privado a sus clientes, con su propio stock y sus propias respuestas aprendidas. El rentero lo prende y apaga en WhatsApp con <strong>.activar</strong> / <strong>.apagar</strong> (también <strong>.on</strong> / <strong>.off</strong>).</p>
+      <p><strong>El panel manda:</strong> si el bot privado no está prendido aquí, el comando <strong>.activar</strong> no funciona en el chat (aunque el cliente lo mande). Es la puerta de pago: si el cliente no pagó, no se activa.</p>
+      <label for="privOwnerName">Nombre del administrador</label>
+      <input id="privOwnerName" aria-label="Nombre del administrador" placeholder="Nombre de quien renta el bot" />
+      <label for="privOwnerNumber">Teléfono del administrador</label>
+      <input id="privOwnerNumber" aria-label="Teléfono del administrador" placeholder="Ej. 529934076547" />
+      <label for="privBotName">Nombre del bot privado (opcional)</label>
+      <input id="privBotName" aria-label="Nombre del bot privado" placeholder="Ej. Asistente de Rtj" />
+      <label for="privGroupLink">Enlace del grupo de WhatsApp (opcional)</label>
+      <input id="privGroupLink" aria-label="Enlace del grupo de WhatsApp" placeholder="https://chat.whatsapp.com/..." />
+      <label><input type="checkbox" id="privPanelActive" checked style="width:auto; margin-right:6px;" /> Activar ahora desde el panel (interruptor maestro)</label>
+      <p>Referencia: bot de grupo $40 · bot privado +$30 (los dos $70). Solo referencia, no es cobro automático.</p>
+      <button onclick="registerOwner()" aria-label="Registrar asistente privado">Registrar asistente privado</button>
+      <p id="privStatusMsg" aria-live="polite"></p>
+      <h3>Asistentes privados registrados</h3>
+      <div id="ownersList">Cargando...</div>
+    </div>
+  </div>
+
+  <script>
+    let ownersCache = [];
+    let lastFocusedBeforeModal = null;
+
+    async function loadGroups() {
+      const [gRes, oRes] = await Promise.all([fetch('/api/groups'), fetch('/api/owners')]);
+      const gData = await gRes.json();
+      const oData = await oRes.json();
+      ownersCache = oData.owners || [];
+      const container = document.getElementById('groupsList');
+      if (!gData.groups || !gData.groups.length) {
+        container.innerHTML = '<p>No hay grupos registrados aún.</p>';
+        renderOwners();
+        return;
+      }
+      const ownerByGroup = {};
+      ownersCache.forEach(o => { if (o.groupJid) ownerByGroup[o.groupJid] = o; });
+      container.innerHTML = '<ul class="groups-ul" role="list">' + gData.groups.map(g => {
+        const owner = ownerByGroup[g.groupJid];
+        const phone = owner ? owner.ownerNumber : null;
+        const label = g.clientLabel || 'Sin etiqueta';
+        return `
+        <li class="group-item" role="listitem">
+          <div class="group-row">
+            <div class="group-info">
+              <strong>${label}</strong><br/>
+              <span class="phone">${phone ? 'Teléfono: ' + phone : 'Sin número registrado'}</span><br/>
+              <small>${g.groupJid}</small><br/>
+              <span class="badge ${g.authorized ? 'ok' : 'no'}">${g.authorized ? 'Autorizado' : 'Bloqueado'}</span>
+              ${g.paused ? '<span class="badge no">Pausado</span>' : ''}
+              ${g.authorized && !g.paused ? '<span class="badge ok">Activo</span>' : ''}
+              <div class="group-auth">
+                <button class="secondary" onclick="toggleAuth('${encodeURIComponent(g.groupJid)}', ${!g.authorized})" aria-label="${g.authorized ? 'Revocar la autorización' : 'Autorizar'} el bot del grupo ${label}">
+                  ${g.authorized ? 'Revocar' : 'Autorizar'}
+                </button>
+              </div>
+            </div>
+            <div class="group-side" role="group" aria-label="Acciones del bot en el grupo ${label}">
+              <button class="danger" onclick="disconnectGroup('${encodeURIComponent(g.groupJid)}')" aria-label="Desconectar definitivamente el bot del grupo ${label}">Desconectar definitivamente</button>
+              <button class="${g.paused ? 'btn-activate' : 'btn-pause'}" onclick="togglePause('${encodeURIComponent(g.groupJid)}', ${!g.paused})" aria-label="${g.paused ? 'Activar' : 'Pausar'} el bot del grupo ${label}">${g.paused ? 'Activar' : 'Pausa'}</button>
+            </div>
+          </div>
+        </li>
+      `}).join('') + '</ul>';
+      renderOwners();
+    }
+
+    function renderOwners() {
+      const container = document.getElementById('ownersList');
+      if (!container) return;
+      if (!ownersCache.length) {
+        container.innerHTML = '<p>No hay asistentes privados registrados aún.</p>';
+        return;
+      }
+      container.innerHTML = '<ul class="owners-ul" role="list">' + ownersCache.map(o => {
+        const name = o.ownerName || 'Sin nombre';
+        return `
+        <li class="group-item" role="listitem">
+          <div class="group-row">
+            <div class="group-info">
+              <strong>${name}</strong>${o.botName ? `<br/>Bot: ${o.botName}` : ''}<br/>
+              <span class="phone">Teléfono: ${o.ownerNumber}</span><br/>
+              <span class="badge ${o.panelActive ? 'ok' : 'no'}">Panel: ${o.panelActive ? 'Prendido' : 'Apagado'}</span>
+              <span class="badge ${o.active ? 'ok' : 'no'}">${o.active ? 'Activo' : 'Apagado'}</span>
+              ${o.paused ? '<span class="badge no">Pausado</span>' : ''}
+              <div class="group-auth">
+                <button class="secondary" onclick="toggleOwnerPanel('${encodeURIComponent(o.ownerNumber)}', ${!o.panelActive})" aria-label="${o.panelActive ? 'Apagar' : 'Prender'} el interruptor del panel del bot privado de ${name}">
+                  ${o.panelActive ? 'Apagar panel' : 'Prender panel'}
+                </button>
+              </div>
+            </div>
+            <div class="group-side" role="group" aria-label="Acciones del bot privado de ${name}">
+              <button class="danger" onclick="disconnectOwner('${encodeURIComponent(o.ownerNumber)}')" aria-label="Desconectar definitivamente el bot privado de ${name}">Desconectar</button>
+              <button class="${o.paused ? 'btn-activate' : 'btn-pause'}" onclick="toggleOwnerPause('${encodeURIComponent(o.ownerNumber)}', ${!o.paused})" aria-label="${o.paused ? 'Activar' : 'Pausar'} el bot privado de ${name}">${o.paused ? 'Activar' : 'Pausa'}</button>
+            </div>
+          </div>
+        </li>
+      `}).join('') + '</ul>';
+    }
+
+    async function loadOwners() {
+      const res = await fetch('/api/owners');
+      const data = await res.json();
+      ownersCache = data.owners || [];
+      renderOwners();
+    }
+
+    function openPrivModal(ownerNumber) {
+      lastFocusedBeforeModal = document.activeElement;
+      const modal = document.getElementById('privModal');
+      if (ownerNumber) document.getElementById('privOwnerNumber').value = ownerNumber;
+      modal.hidden = false;
+      document.getElementById('privOwnerNumber').focus();
+    }
+
+    function closePrivModal() {
+      document.getElementById('privModal').hidden = true;
+      if (lastFocusedBeforeModal && lastFocusedBeforeModal.focus) lastFocusedBeforeModal.focus();
+    }
+
+    document.getElementById('privModal').addEventListener('click', (e) => {
+      if (e.target.id === 'privModal') closePrivModal();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !document.getElementById('privModal').hidden) closePrivModal();
+    });
+
+    async function joinGroup() {
+      const inviteLink = document.getElementById('inviteLink').value.trim();
+      const clientLabel = document.getElementById('clientLabel').value.trim();
+      const ownerName = document.getElementById('ownerName').value.trim();
+      const ownerNumber = document.getElementById('ownerNumber').value.trim();
+      const botName = document.getElementById('botName').value.trim();
+      const statusMsg = document.getElementById('statusMsg');
+      statusMsg.textContent = 'Procesando...';
+
+      const res = await fetch('/api/groups/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inviteLink, clientLabel, ownerName, ownerNumber, botName })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        statusMsg.textContent = 'Bot unido y autorizado en: ' + data.groupJid;
+        document.getElementById('inviteLink').value = '';
+        document.getElementById('clientLabel').value = '';
+        document.getElementById('ownerName').value = '';
+        document.getElementById('ownerNumber').value = '';
+        document.getElementById('botName').value = '';
+        loadGroups();
+      } else {
+        statusMsg.textContent = 'Error: ' + (data.error || 'No se pudo unir');
+      }
+    }
+
+    async function registerOwner() {
+      const ownerName = document.getElementById('privOwnerName').value.trim();
+      const ownerNumber = document.getElementById('privOwnerNumber').value.trim();
+      const botName = document.getElementById('privBotName').value.trim();
+      const groupLink = document.getElementById('privGroupLink').value.trim();
+      const panelActive = document.getElementById('privPanelActive').checked;
+      const statusMsg = document.getElementById('privStatusMsg');
+      statusMsg.textContent = 'Procesando...';
+
+      const res = await fetch('/api/owners/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerName, ownerNumber, groupJid: groupLink, botName, panelActive })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        statusMsg.textContent = 'Asistente privado registrado para ' + data.owner.ownerNumber + (data.owner.panelActive ? ' y prendido desde el panel.' : '.') + ' El rentero lo prende en WhatsApp con .activar.';
+        document.getElementById('privOwnerName').value = '';
+        document.getElementById('privOwnerNumber').value = '';
+        document.getElementById('privBotName').value = '';
+        document.getElementById('privGroupLink').value = '';
+        loadOwners();
+      } else {
+        statusMsg.textContent = 'Error: ' + (data.error || 'No se pudo registrar');
+      }
+    }
+
+    async function toggleAuth(encodedJid, authorized) {
+      await fetch(`/api/groups/${encodedJid}/auth`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ authorized })
+      });
+      loadGroups();
+    }
+
+    async function togglePause(encodedJid, paused) {
+      await fetch(`/api/groups/${encodedJid}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused })
+      });
+      loadGroups();
+    }
+
+    async function disconnectGroup(encodedJid) {
+      if (!confirm('¿Seguro que quieres desconectar el bot de este grupo para siempre? El bot saldrá del grupo y el lugar quedará libre para otro cliente. El bot privado de este rentero también se desconectará.')) return;
+      const res = await fetch(`/api/groups/${encodedJid}/disconnect`, { method: 'POST' });
+      const data = await res.json();
+      const msg = document.getElementById('groupsMsg');
+      if (data.disconnectedOwners && data.disconnectedOwners.length) {
+        msg.textContent = 'Aviso: El bot privado de ' + data.disconnectedOwners.join(', ') + ' también se desconectó. Para usarlo solo en privado, regístralo de nuevo en el panel de bots de chat privado.';
+      } else {
+        msg.textContent = '';
+      }
+      loadGroups();
+    }
+
+    async function toggleOwnerPanel(encodedNumber, panelActive) {
+      await fetch(`/api/owners/${encodedNumber}/panel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ panelActive })
+      });
+      loadOwners();
+    }
+
+    async function toggleOwnerPause(encodedNumber, paused) {
+      await fetch(`/api/owners/${encodedNumber}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused })
+      });
+      loadOwners();
+    }
+
+    async function disconnectOwner(encodedNumber) {
+      if (!confirm('¿Seguro que quieres desconectar este asistente privado para siempre?')) return;
+      await fetch(`/api/owners/${encodedNumber}/disconnect`, { method: 'POST' });
+      loadOwners();
+    }
+
+    loadGroups();
+  </script>
+</body>
+</html>

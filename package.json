@@ -1,0 +1,14 @@
+{
+  "name": "streaming-bot",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index-render-full.js",
+  "scripts": {
+    "start": "node index-render-full.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.24",
+    "pg": "^8.23.1",
+    "pino": "^9.5.0"
+  }
+}

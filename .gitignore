@@ -1,0 +1,4 @@
+node_modules/
+auth_info/
+groups_db.json
+timers_db.json
