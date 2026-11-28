@@ -529,7 +529,9 @@ function startAdminPanelServer() {
 // cuando escribe en privado, porque remoteJidAlt viene vacío.
 // v9 2026-11-28: el mapa de Baileys no conocía el LID del Business y
 // remoteJidAlt venía vacío, así que .activar desde Business se trataba
-// como cliente ("asistente apagado").
+// como cliente ("asistente apagado"). v10: los renteros privados no
+// tienen groupJid en la base, así que se agrega la búsqueda en todos
+// los grupos donde está el bot (groupFetchAllParticipating).
 const lidPhoneCache = new Map();
 async function phoneForLid(sock, lidJid) {
   const lid = String(lidJid || '').split('@')[0];
@@ -551,6 +553,18 @@ async function phoneForLid(sock, lidJid) {
       if (!owner.groupJid) continue;
       const meta = await sock.groupMetadata(owner.groupJid);
       const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
+      if (phone) { lidPhoneCache.set(lid, phone); return phone; }
+    }
+  } catch {}
+  // 3) Todos los grupos donde está el bot (v10, 2026-11-28): los renteros
+  // privados no tienen groupJid en la base (viene vacío), así que el paso
+  // 2 no encontraba nada. groupFetchAllParticipating trae los grupos con
+  // sus participantes; ahí WhatsApp pone juntos el LID y el número.
+  try {
+    const all = await sock.groupFetchAllParticipating?.();
+    const groups = all ? Object.values(all) : [];
+    for (const g of groups) {
+      const phone = phoneFromGroupParticipants(g?.participants || [], lidJid);
       if (phone) { lidPhoneCache.set(lid, phone); return phone; }
     }
   } catch {}
