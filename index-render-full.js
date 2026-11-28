@@ -123,83 +123,152 @@ const INFO_KEYS = {
   iptv: 'iptv'
 };
 
-const MENU_TEXT = `╔══════════════════════╗
-   *STREAMING BOT ⚡*
-╚══════════════════════╝
+// .menú dividido (v6, Rtj 2026-11-27 23:11): igual que la Tienda 2.1.
+// .menú = encabezado corto. .1 = comandos de clientes. .2 = comandos de
+// administradores (solo admins). .ayuda 1 = ayuda de clientes, .ayuda 2 =
+// ayuda de administradores. .ayuda sin número = por rol.
+const MENU_TEXT = `⚡ *STREAMING BOT*
 
-*COMANDOS ADMIN*
-┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-⚡ *.abrir* — Abrir el grupo ahora
-⚡ *.abrir en [tiempo]* — Abrir al cumplir el tiempo (ej. .abrir en 10h)
-⚡ *.cerrar* — Cerrar el grupo ahora
-⚡ *.cerrar en [tiempo]* — Cerrar al cumplir el tiempo (ej. .cerrar en 1h)
-⚡ *.kick* — Eliminar usuario
-⚡ *.n* [texto] — Notificar a todos con tu mensaje
-⚡ *.bienvenida on/off* — Activar/desactivar bienvenida y despedida
-⚡ *.bienvenida* [texto] — Personalizar bienvenida ({usuario}, {grupo})
-⚡ *.expulsado* [texto] — Personalizar mensaje al expulsar ({usuario}, {grupo})
-⚡ *.despedida* [texto] — Personalizar despedida al salir ({usuario}, {grupo})
-⚡ *.antilink on/off* — Activar/desactivar antilinks
-⚡ *.kick on/off* — Activar/desactivar el comando .kick
-⚡ *.n on/off* — Activar/desactivar el comando .n
-⚡ *.pago* [info] — Personalizar método de pago
-⚡ *.combos* [info] — Personalizar combos (ej. .combos HBO + Prime $90)
-⚡ *.combos2* [info] — Personalizar combos2
-⚡ *.combos3* [info] — Personalizar combos3
-⚡ *.combos4* [info] — Personalizar combos4
-⚡ *.combos5* [info] — Personalizar combos5
-⚡ *.stock* [info] — Personalizar stock general
-⚡ *.documentos* [info] — Personalizar documentos
-⚡ *.netflix* [info] — Personalizar Netflix
-⚡ *.disney* [info] — Personalizar Disney
-⚡ *.prime video* [info] — Personalizar Prime Video
-⚡ *.hbo* [info] — Personalizar HBO
-⚡ *.youtube* [info] — Personalizar YouTube
-⚡ *.apple* [info] — Personalizar Apple
-⚡ *.paramount* [info] — Personalizar Paramount
-⚡ *.vix* [info] — Personalizar Vix
-⚡ *.spotify* [info] — Personalizar Spotify
-⚡ *.canva* [info] — Personalizar Canva
-⚡ *.crunchyroll* [info] — Personalizar Crunchyroll
-⚡ *.diamantes* [info] — Personalizar diamantes
-⚡ *.ficha* [info] — Personalizar ficha
-⚡ *.maxeo* [info] — Personalizar maxeos
-⚡ *.códigos* [info] — Personalizar códigos
-⚡ *.iptv* [info] — Personalizar IPTV
-⚡ *.sorteo* [descripción] — Abrir sorteo
-⚡ *.ganador sorteo* — Elegir ganador al azar
-
-*COMANDOS MIEMBROS*
-┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
-⚡ *.pago* — Ver método de pago
-⚡ *.combos* — Ver combos disponibles
-⚡ *.combos2* — Ver combos2 disponibles
-⚡ *.combos3* — Ver combos3 disponibles
-⚡ *.combos4* — Ver combos4 disponibles
-⚡ *.combos5* — Ver combos5 disponibles
-⚡ *.stock* — Ver stock general
-⚡ *.documentos* — Ver documentos
-⚡ *.netflix* — Ver info Netflix
-⚡ *.disney* — Ver info Disney
-⚡ *.prime video* — Ver info Prime Video
-⚡ *.hbo* — Ver info HBO
-⚡ *.youtube* — Ver info YouTube
-⚡ *.apple* — Ver info Apple
-⚡ *.paramount* — Ver info Paramount
-⚡ *.vix* — Ver info Vix
-⚡ *.spotify* — Ver info Spotify
-⚡ *.canva* — Ver info Canva
-⚡ *.crunchyroll* — Ver info Crunchyroll
-⚡ *.diamantes* — Ver info diamantes
-⚡ *.ficha* — Ver info ficha
-⚡ *.maxeo* — Ver info maxeos
-⚡ *.códigos* — Ver info códigos
-⚡ *.iptv* — Ver info IPTV
-⚡ *.entrar sorteo* — Participar en el sorteo activo
-⚡ *.bot* — Info del bot
-⚡ *.menu* — Ver este menú
+Envía .1 si quieres ver los comandos para clientes.
+Envía .2 si quieres ver los comandos de administradores.
 
 > _STREAMING BOT ⚡_`;
+
+// Lista de comandos para clientes (.1): con .ayuda 1 al final. El
+// encabezado pide leer .ayuda 1 para entender cada comando.
+const CLIENT_MENU_TEXT = `⚡ *STREAMING BOT — COMANDOS PARA CLIENTES*
+
+Por favor lee toda la información de .ayuda 1 para que entiendas todos y cada uno de los comandos.
+
+⚡ .pago — Ver método de pago
+⚡ .combos — Ver combos disponibles
+⚡ .combos2 — Ver combos2 disponibles
+⚡ .combos3 — Ver combos3 disponibles
+⚡ .combos4 — Ver combos4 disponibles
+⚡ .combos5 — Ver combos5 disponibles
+⚡ .stock — Ver stock general
+⚡ .documentos — Ver documentos
+⚡ .netflix — Ver info Netflix
+⚡ .disney — Ver info Disney
+⚡ .prime video — Ver info Prime Video
+⚡ .hbo — Ver info HBO
+⚡ .youtube — Ver info YouTube
+⚡ .apple — Ver info Apple
+⚡ .paramount — Ver info Paramount
+⚡ .vix — Ver info Vix
+⚡ .spotify — Ver info Spotify
+⚡ .canva — Ver info Canva
+⚡ .crunchyroll — Ver info Crunchyroll
+⚡ .diamantes — Ver info diamantes
+⚡ .ficha — Ver info ficha
+⚡ .maxeo — Ver info maxeos
+⚡ .códigos — Ver info códigos
+⚡ .iptv — Ver info IPTV
+⚡ .entrar sorteo — Participar en el sorteo activo
+⚡ .bot — Info del bot
+⚡ .menu — Ver este menú
+⚡ .ayuda 1 — Ver cómo funciona cada comando de clientes`;
+
+// Lista de comandos para administradores (.2): solo administradores del
+// grupo. Si un cliente envía .2, el bot responde que es exclusivo para
+// administradores y no muestra la lista.
+const ADMIN_MENU_TEXT = `⚡ *STREAMING BOT — COMANDOS PARA ADMINISTRADORES*
+
+⚡ .abrir — Abrir el grupo ahora
+⚡ .abrir en [tiempo] — Abrir al cumplir el tiempo (ej. .abrir en 10h)
+⚡ .cerrar — Cerrar el grupo ahora
+⚡ .cerrar en [tiempo] — Cerrar al cumplir el tiempo (ej. .cerrar en 1h)
+⚡ .kick — Eliminar usuario
+⚡ .n [texto] — Notificar a todos con tu mensaje
+⚡ .bienvenida on/off — Activar/desactivar bienvenida y despedida
+⚡ .bienvenida [texto] — Personalizar bienvenida ({usuario}, {grupo})
+⚡ .expulsado [texto] — Personalizar mensaje al expulsar ({usuario}, {grupo})
+⚡ .despedida [texto] — Personalizar despedida al salir ({usuario}, {grupo})
+⚡ .antilink on/off — Activar/desactivar antilinks
+⚡ .kick on/off — Activar/desactivar el comando .kick
+⚡ .n on/off — Activar/desactivar el comando .n
+⚡ .pago [info] — Personalizar método de pago
+⚡ .combos [info] — Personalizar combos (ej. .combos HBO + Prime $90)
+⚡ .combos2 [info] — Personalizar combos2
+⚡ .combos3 [info] — Personalizar combos3
+⚡ .combos4 [info] — Personalizar combos4
+⚡ .combos5 [info] — Personalizar combos5
+⚡ .stock [info] — Personalizar stock general
+⚡ .documentos [info] — Personalizar documentos
+⚡ .netflix [info] — Personalizar Netflix
+⚡ .disney [info] — Personalizar Disney
+⚡ .prime video [info] — Personalizar Prime Video
+⚡ .hbo [info] — Personalizar HBO
+⚡ .youtube [info] — Personalizar YouTube
+⚡ .apple [info] — Personalizar Apple
+⚡ .paramount [info] — Personalizar Paramount
+⚡ .vix [info] — Personalizar Vix
+⚡ .spotify [info] — Personalizar Spotify
+⚡ .canva [info] — Personalizar Canva
+⚡ .crunchyroll [info] — Personalizar Crunchyroll
+⚡ .diamantes [info] — Personalizar diamantes
+⚡ .ficha [info] — Personalizar ficha
+⚡ .maxeo [info] — Personalizar maxeos
+⚡ .códigos [info] — Personalizar códigos
+⚡ .iptv [info] — Personalizar IPTV
+⚡ .sorteo [descripción] — Abrir sorteo
+⚡ .ganador sorteo — Elegir ganador al azar`;
+
+// Ayuda de clientes (.ayuda 1): explica para qué sirve cada comando y
+// cómo enviarlo.
+const CLIENT_AYUDA_TEXT = `ℹ️ *AYUDA — COMANDOS PARA CLIENTES*
+
+*¿CÓMO VEO EL MÉTODO DE PAGO?*
+Envía .pago en el grupo y te muestra los datos para pagar.
+
+*¿CÓMO VEO LOS COMBOS?*
+Envía .combos en el grupo y te muestra los combos disponibles. También hay .combos2, .combos3, .combos4 y .combos5.
+
+*¿CÓMO VEO EL STOCK?*
+Envía .stock en el grupo y te muestra las plataformas disponibles y sus precios.
+
+*¿CÓMO VEO LOS DOCUMENTOS?*
+Envía .documentos en el grupo y te muestra la lista de precios de los trámites y documentos.
+
+*¿CÓMO VEO LA INFO DE UNA PLATAFORMA?*
+Envía el comando de la plataforma, por ejemplo .netflix, .disney, .spotify o .youtube, y te muestra su información y precios.
+
+*¿CÓMO PARTICIPO EN UN SORTEO?*
+Envía .entrar sorteo en el grupo para anotarte en el sorteo activo.
+
+*¿CÓMO VEO LA INFO DEL BOT?*
+Envía .bot en el grupo.
+
+*¿CÓMO VEO EL MENÚ?*
+Envía .menu en el grupo. Envía .1 para ver solo los comandos de clientes y .2 para ver los de administradores (solo administradores).`;
+
+// Ayuda de administradores (.ayuda 2): explica para qué sirve cada
+// comando y cómo enviarlo. Solo administradores.
+const ADMIN_AYUDA_TEXT = `ℹ️ *AYUDA — COMANDOS PARA ADMINISTRADORES*
+
+*¿CÓMO ABRO O CIERRO EL GRUPO?*
+Envía .abrir para abrir el grupo ahora, o .abrir en 10h para abrirlo al cumplir el tiempo. Envía .cerrar para cerrarlo ahora, o .cerrar en 1h para cerrarlo al cumplir el tiempo.
+
+*¿CÓMO ELIMINO A UN USUARIO?*
+Envía .kick respondiendo al mensaje del usuario, o menciona al usuario.
+
+*¿CÓMO MANDO UN AVISO A TODOS?*
+Envía .n y tu mensaje, por ejemplo .n Recuerden pagar su renta.
+
+*¿CÓMO PERSONALIZO LA BIENVENIDA Y LA DESPEDIDA?*
+Envía .bienvenida on para activarlas o .bienvenida off para apagarlas. Envía .bienvenida y tu texto para personalizar el mensaje de bienvenida. Usa {usuario} para el nombre y {grupo} para el nombre del grupo. Igual con .despedida y .expulsado.
+
+*¿CÓMO PRENDO O APAGO EL ANTILINK?*
+Envía .antilink on para prenderlo o .antilink off para apagarlo.
+
+*¿CÓMO PRENDO O APAGO EL COMANDO .KICK O .N?*
+Envía .kick on o .kick off. Envía .n on o .n off.
+
+*¿CÓMO PONGO EL MÉTODO DE PAGO, LOS COMBOS, EL STOCK Y LOS PRECIOS?*
+Envía el comando con la información, por ejemplo .pago y tus datos, .combos HBO + Prime $90, .stock y tu lista, .netflix Perfil 65. Para ver lo que ya pusiste, envía el comando solo, sin nada.
+
+*¿CÓMO ABRO UN SORTEO?*
+Envía .sorteo y la descripción. Para elegir al ganador envía .ganador sorteo.`;
 
 function formatTemplate(template, { userNumber, groupName }) {
   return template
@@ -936,8 +1005,45 @@ async function startBot() {
       const firstWord = withoutDot.split(/\s+/)[0].toLowerCase();
       const restText = withoutDot.slice(firstWord.length).trim();
 
-      if (lowerBody === '.menu') {
+      if (lowerBody === '.menu' || lowerBody === '.menú') {
         await sock.sendMessage(chatJid, { text: MENU_TEXT });
+        continue;
+      }
+
+      // .1 = comandos de clientes, .2 = comandos de administradores (solo
+      // admins, igual que la Tienda 2.1). .ayuda 1 = ayuda de clientes,
+      // .ayuda 2 = ayuda de administradores; .ayuda sin número = por rol.
+      if (lowerBody === '.1') {
+        await sock.sendMessage(chatJid, { text: CLIENT_MENU_TEXT });
+        continue;
+      }
+
+      if (lowerBody === '.2') {
+        const admin = await isGroupAdmin(sock, chatJid, senderJid);
+        if (!admin) {
+          await sock.sendMessage(chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .1 para ver los comandos de clientes.' });
+          continue;
+        }
+        await sock.sendMessage(chatJid, { text: ADMIN_MENU_TEXT });
+        continue;
+      }
+
+      if (firstWord === 'ayuda') {
+        const admin = await isGroupAdmin(sock, chatJid, senderJid);
+        if (restText === '1') {
+          await sock.sendMessage(chatJid, { text: CLIENT_AYUDA_TEXT });
+          continue;
+        }
+        if (restText === '2') {
+          if (!admin) {
+            await sock.sendMessage(chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .ayuda 1 para ver la ayuda de clientes.' });
+            continue;
+          }
+          await sock.sendMessage(chatJid, { text: ADMIN_AYUDA_TEXT });
+          continue;
+        }
+        // .ayuda sin número: por rol (el admin ve la de admins, el cliente la de clientes).
+        await sock.sendMessage(chatJid, { text: admin ? ADMIN_AYUDA_TEXT : CLIENT_AYUDA_TEXT });
         continue;
       }
 
