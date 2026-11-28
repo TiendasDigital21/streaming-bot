@@ -101,6 +101,19 @@ export function phoneFromGroupParticipants(participants, lidJid) {
   return p ? String(p.phoneNumber).replace(/[^0-9]/g, '') : null;
 }
 
+// Devuelve el id del grupo donde aparece el LID entre sus participantes
+// (por el id, aunque todavía no traiga el número). v11: así se sabe a
+// qué grupo pedirle groupMetadata para sacar el teléfono fresco.
+export function findGroupWithLid(groups, lidJid) {
+  if (!Array.isArray(groups) || !lidJid) return null;
+  const lid = String(lidJid).split('@')[0];
+  for (const g of groups) {
+    const parts = g?.participants || [];
+    if (parts.some((p) => String(p?.id || '').split('@')[0] === lid)) return g.id || null;
+  }
+  return null;
+}
+
 export function isBotNotAdminError(err) {
   if (!err) return false;
   const code = err?.output?.statusCode || err?.statusCode || err?.code;

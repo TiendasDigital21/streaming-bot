@@ -69,9 +69,6 @@ import {
   decideClientReply,
   canPrivateBotReply,
   buildClientActivatedReply,
-  buildClientNotPanelActiveReply,
-  buildClientPausedReply,
-  buildClientOffReply,
   buildStockText,
   buildAdminReceiptNotice,
   extractQAPairs,
@@ -87,6 +84,7 @@ import {
   buildYouTubeLinkReply,
   phoneFromJid,
   phoneFromGroupParticipants,
+  findGroupWithLid,
   isBotNotAdminError
 } from './privado-logica.js';
 import { usePgAuthState } from './pg-auth.js';
@@ -560,14 +558,26 @@ async function phoneForLid(sock, lidJid) {
   // privados no tienen groupJid en la base (viene vacío), así que el paso
   // 2 no encontraba nada. groupFetchAllParticipating trae los grupos con
   // sus participantes; ahí WhatsApp pone juntos el LID y el número.
+  // v11 (2026-11-28): groupFetchAllParticipating NO trae el número de los
+  // participantes (solo el LID), así que el paso de v10 no resolvía nada
+  // (logs 09:41: los .activar llegaron pero sin resolución). Ahora, si un
+  // grupo tiene al LID entre sus participantes, se pide groupMetadata de
+  // ESE grupo para sacar el número fresco.
   try {
     const all = await sock.groupFetchAllParticipating?.();
     const groups = all ? Object.values(all) : [];
-    for (const g of groups) {
-      const phone = phoneFromGroupParticipants(g?.participants || [], lidJid);
-      if (phone) { lidPhoneCache.set(lid, phone); return phone; }
+    const groupId = findGroupWithLid(groups, lidJid);
+    if (groupId) {
+      const meta = await sock.groupMetadata(groupId);
+      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
+      if (phone) {
+        console.log('📱 LID resuelto por grupo:', lid, '->', phone);
+        lidPhoneCache.set(lid, phone);
+        return phone;
+      }
     }
   } catch {}
+  console.log('📱 LID sin resolver:', lid);
   return null;
 }
 
@@ -611,21 +621,21 @@ async function handleClientActivation(sock, msg, clientNumber) {
     groupMemberships: groupOwner ? [{ ownerNumber: groupOwner.ownerNumber, members: [clientNumber] }] : [],
     defaultOwner: defaultPanelOwner ? defaultPanelOwner.ownerNumber : null
   });
+  // Regla de Rtj (2026-11-28 09:35): cuando el bot está apagado NO debe
+  // contestarle nada a los clientes, solo a él. Por eso estos casos se
+  // quedan en silencio (return sin mensaje) en vez de avisarle al cliente
+  // que el asistente está apagado, en pausa o sin panel.
   if (!routed.ownerNumber) {
-    await sock.sendMessage(chatJid, { text: buildClientNotPanelActiveReply() });
     return;
   }
   const owner = await getOwner(routed.ownerNumber);
   if (!owner || !owner.panelActive) {
-    await sock.sendMessage(chatJid, { text: buildClientNotPanelActiveReply() });
     return;
   }
   if (owner.paused) {
-    await sock.sendMessage(chatJid, { text: buildClientPausedReply() });
     return;
   }
   if (!owner.active) {
-    await sock.sendMessage(chatJid, { text: buildClientOffReply() });
     return;
   }
   await setChatEnabled(owner.ownerNumber, clientNumber, true);
@@ -682,7 +692,8 @@ async function handlePrivateMessage(sock, msg) {
     defaultOwner: defaultOwner ? defaultOwner.ownerNumber : null
   });
   if (!routed.ownerNumber) {
-    await sock.sendMessage(chatJid, { text: '⚠️ Este asistente todavía no está activo. El administrador debe activarlo primero.' });
+    // Regla de Rtj (2026-11-28 09:35): sin rentero, el bot no le contesta
+    // nada al cliente (silencio), solo responde cuando está activado.
     return;
   }
   const owner = await getOwner(routed.ownerNumber);
