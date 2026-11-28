@@ -94,6 +94,13 @@ export function phoneFromJid(jid, altJid) {
 // devuelve 403 / not-authorized cuando groupSettingUpdate o
 // groupParticipantsUpdate los pide alguien que no es admin del grupo.
 // Puro, sin Baileys.
+export function phoneFromGroupParticipants(participants, lidJid) {
+  if (!Array.isArray(participants) || !lidJid) return null;
+  const lid = String(lidJid).split('@')[0];
+  const p = participants.find(x => x && String(x.id || '').split('@')[0] === lid && x.phoneNumber);
+  return p ? String(p.phoneNumber).replace(/[^0-9]/g, '') : null;
+}
+
 export function isBotNotAdminError(err) {
   if (!err) return false;
   const code = err?.output?.statusCode || err?.statusCode || err?.code;

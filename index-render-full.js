@@ -86,6 +86,7 @@ import {
   formatUrlImportSummary,
   buildYouTubeLinkReply,
   phoneFromJid,
+  phoneFromGroupParticipants,
   isBotNotAdminError
 } from './privado-logica.js';
 import { usePgAuthState } from './pg-auth.js';
@@ -521,14 +522,36 @@ function startAdminPanelServer() {
 // El encendido/apagado en el chat es SOLO por comando de texto (.activar,
 // .apagar, .on, .off); no hay botones dentro de WhatsApp.
 
-// Intentar resolver el número de teléfono real de un LID con el mapa
-// interno de Baileys (si lo tiene aprendido). Devuelve null si no puede.
+// Intentar resolver el número de teléfono real de un LID. Primero con el
+// mapa interno de Baileys (si lo tiene aprendido); si no, buscando el LID
+// entre los participantes de los grupos de los renteros (ahí WhatsApp
+// pone juntos el LID y el número). Sin esto el bot no reconoce al dueño
+// cuando escribe en privado, porque remoteJidAlt viene vacío.
+// v9 2026-11-28: el mapa de Baileys no conocía el LID del Business y
+// remoteJidAlt venía vacío, así que .activar desde Business se trataba
+// como cliente ("asistente apagado").
+const lidPhoneCache = new Map();
 async function phoneForLid(sock, lidJid) {
+  const lid = String(lidJid || '').split('@')[0];
+  if (!lid) return null;
+  if (lidPhoneCache.has(lid)) return lidPhoneCache.get(lid);
   try {
     const fn = sock.signalRepository?.lidMapping?.getPNForLID;
     if (typeof fn === 'function') {
       const pn = await fn.call(sock.signalRepository.lidMapping, lidJid);
-      if (pn) return String(pn).split('@')[0].replace(/\D/g, '');
+      if (pn) {
+        const phone = String(pn).split('@')[0].replace(/\D/g, '');
+        if (phone) { lidPhoneCache.set(lid, phone); return phone; }
+      }
+    }
+  } catch {}
+  try {
+    const owners = await listOwners();
+    for (const owner of owners) {
+      if (!owner.groupJid) continue;
+      const meta = await sock.groupMetadata(owner.groupJid);
+      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
+      if (phone) { lidPhoneCache.set(lid, phone); return phone; }
     }
   } catch {}
   return null;
