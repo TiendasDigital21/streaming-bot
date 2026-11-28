@@ -90,6 +90,18 @@ export function phoneFromJid(jid, altJid) {
   return pick(jid);
 }
 
+// ¿El error es porque el bot no es administrador del grupo? WhatsApp
+// devuelve 403 / not-authorized cuando groupSettingUpdate o
+// groupParticipantsUpdate los pide alguien que no es admin del grupo.
+// Puro, sin Baileys.
+export function isBotNotAdminError(err) {
+  if (!err) return false;
+  const code = err?.output?.statusCode || err?.statusCode || err?.code;
+  if (code === 403 || code === '403') return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('not-authorized') || msg.includes('not authorized') || msg.includes('403') || msg.includes('forbidden');
+}
+
 export function norm(str) {
   return String(str || '')
     .toLowerCase()

@@ -85,7 +85,8 @@ import {
   buildCatalogFromParsed,
   formatUrlImportSummary,
   buildYouTubeLinkReply,
-  phoneFromJid
+  phoneFromJid,
+  isBotNotAdminError
 } from './privado-logica.js';
 import { usePgAuthState } from './pg-auth.js';
 
@@ -1145,148 +1146,161 @@ async function startBot() {
           continue;
         }
 
-        if (firstWord === 'abrir') {
-          if (!restText) {
-            await sock.groupSettingUpdate(chatJid, 'not_announcement');
-            await sock.sendMessage(chatJid, { text: '🔓 El grupo se abrió ahora mismo.' });
-          } else {
-            const matchEn = restText.match(/^en\s+(.+)$/i);
-            const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
-            if (!ms) {
+        // Protección (v8, 2026-11-28): si un comando de grupo falla (por
+        // ejemplo, el bot no es administrador y groupSettingUpdate da 403),
+        // el bot contesta el error en vez de tumbarse el proceso.
+        try {
+          if (firstWord === 'abrir') {
+            if (!restText) {
+              await sock.groupSettingUpdate(chatJid, 'not_announcement');
+              await sock.sendMessage(chatJid, { text: '🔓 El grupo se abrió ahora mismo.' });
+            } else {
+              const matchEn = restText.match(/^en\s+(.+)$/i);
+              const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
+              if (!ms) {
+                await sock.sendMessage(chatJid, {
+                  text: '⚠️ Usa *.abrir* para abrir ya, o *.abrir en 10h* / *.abrir en 5m* para iniciar el temporizador.'
+                });
+                continue;
+              }
+              const label = matchEn[1].trim();
+              const targetTime = await scheduleCountdown(chatJid, 'open', ms, label);
               await sock.sendMessage(chatJid, {
-                text: '⚠️ Usa *.abrir* para abrir ya, o *.abrir en 10h* / *.abrir en 5m* para iniciar el temporizador.'
+                text: `⏳ Temporizador iniciado: el grupo se abrirá en *${label}* (a las *${formatHourClock(targetTime)}*).`
+              });
+            }
+          } else if (firstWord === 'cerrar') {
+            if (!restText) {
+              await sock.groupSettingUpdate(chatJid, 'announcement');
+              await sock.sendMessage(chatJid, { text: '🔒 El grupo se cerró ahora mismo.' });
+            } else {
+              const matchEn = restText.match(/^en\s+(.+)$/i);
+              const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
+              if (!ms) {
+                await sock.sendMessage(chatJid, {
+                  text: '⚠️ Usa *.cerrar* para cerrar ya, o *.cerrar en 1h* / *.cerrar en 1m* para iniciar el temporizador.'
+                });
+                continue;
+              }
+              const label = matchEn[1].trim();
+              const targetTime = await scheduleCountdown(chatJid, 'close', ms, label);
+              await sock.sendMessage(chatJid, {
+                text: `⏳ Temporizador iniciado: el grupo se cerrará en *${label}* (a las *${formatHourClock(targetTime)}*).`
+              });
+            }
+          } else if (firstWord === 'kick') {
+            const modeArg = restText.toLowerCase();
+            if (modeArg === 'on' || modeArg === 'off') {
+              await updateGroupSetting(chatJid, 'kickEnabled', modeArg === 'on');
+              await sock.sendMessage(chatJid, { text: `⚙️ Comando *.kick* ahora está *${modeArg.toUpperCase()}*.` });
+              continue;
+            }
+            if (!cfg.settings.kickEnabled) {
+              await sock.sendMessage(chatJid, { text: '⚠️ El comando *.kick* está desactivado en este grupo.' });
+              continue;
+            }
+            const target = extractTargetUser(msg);
+            if (!target) {
+              await sock.sendMessage(chatJid, { text: '⚠️ Menciona o responde al mensaje del usuario que deseas eliminar.' });
+              continue;
+            }
+            await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
+          } else if (firstWord === 'n') {
+            const modeArg = restText.toLowerCase();
+            if (modeArg === 'on' || modeArg === 'off') {
+              await updateGroupSetting(chatJid, 'nEnabled', modeArg === 'on');
+              await sock.sendMessage(chatJid, { text: `⚙️ Comando *.n* ahora está *${modeArg.toUpperCase()}*.` });
+              continue;
+            }
+            if (!cfg.settings.nEnabled) {
+              await sock.sendMessage(chatJid, { text: '⚠️ El comando *.n* está desactivado en este grupo.' });
+              continue;
+            }
+            if (!restText) {
+              await sock.sendMessage(chatJid, { text: '⚠️ Escribe el mensaje a notificar. Ejemplo: *.n Ofertas disponibles*' });
+              continue;
+            }
+            const metadata = await sock.groupMetadata(chatJid);
+            const mentions = metadata.participants.map((p) => p.id);
+            await sock.sendMessage(chatJid, {
+              text: `📢 *AVISO GENERAL*\n\n${restText}`,
+              mentions
+            });
+          } else if (firstWord === 'bienvenida') {
+            if (!restText) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Usa *.bienvenida on/off* o *.bienvenida [texto]*.\nEjemplo: *.bienvenida Bienvenido a {grupo}, @{usuario}!*'
               });
               continue;
             }
-            const label = matchEn[1].trim();
-            const targetTime = await scheduleCountdown(chatJid, 'open', ms, label);
-            await sock.sendMessage(chatJid, {
-              text: `⏳ Temporizador iniciado: el grupo se abrirá en *${label}* (a las *${formatHourClock(targetTime)}*).`
-            });
-          }
-        } else if (firstWord === 'cerrar') {
-          if (!restText) {
-            await sock.groupSettingUpdate(chatJid, 'announcement');
-            await sock.sendMessage(chatJid, { text: '🔒 El grupo se cerró ahora mismo.' });
-          } else {
-            const matchEn = restText.match(/^en\s+(.+)$/i);
-            const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
-            if (!ms) {
+            const lowerArg = restText.toLowerCase();
+            if (lowerArg === 'on' || lowerArg === 'off') {
+              await updateGroupSetting(chatJid, 'bienvenida', lowerArg === 'on');
               await sock.sendMessage(chatJid, {
-                text: '⚠️ Usa *.cerrar* para cerrar ya, o *.cerrar en 1h* / *.cerrar en 1m* para iniciar el temporizador.'
+                text: `⚡ Bienvenida/despedida/expulsión: *${lowerArg.toUpperCase()}*.`
+              });
+            } else {
+              await updateGroupMessage(chatJid, 'welcomeMsg', restText);
+              await sock.sendMessage(chatJid, {
+                text: `✅ Mensaje de bienvenida personalizado para este grupo:\n\n${restText}`
+              });
+            }
+          } else if (firstWord === 'expulsado') {
+            if (!restText) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Escribe el mensaje cuando expulsan a alguien. Ejemplo: *.expulsado @{usuario} fue eliminado de {grupo}.*'
               });
               continue;
             }
-            const label = matchEn[1].trim();
-            const targetTime = await scheduleCountdown(chatJid, 'close', ms, label);
+            await updateGroupMessage(chatJid, 'kickMsg', restText);
             await sock.sendMessage(chatJid, {
-              text: `⏳ Temporizador iniciado: el grupo se cerrará en *${label}* (a las *${formatHourClock(targetTime)}*).`
+              text: `✅ Mensaje de expulsión personalizado para este grupo:\n\n${restText}`
             });
-          }
-        } else if (firstWord === 'kick') {
-          const modeArg = restText.toLowerCase();
-          if (modeArg === 'on' || modeArg === 'off') {
-            await updateGroupSetting(chatJid, 'kickEnabled', modeArg === 'on');
-            await sock.sendMessage(chatJid, { text: `⚙️ Comando *.kick* ahora está *${modeArg.toUpperCase()}*.` });
-            continue;
-          }
-          if (!cfg.settings.kickEnabled) {
-            await sock.sendMessage(chatJid, { text: '⚠️ El comando *.kick* está desactivado en este grupo.' });
-            continue;
-          }
-          const target = extractTargetUser(msg);
-          if (!target) {
-            await sock.sendMessage(chatJid, { text: '⚠️ Menciona o responde al mensaje del usuario que deseas eliminar.' });
-            continue;
-          }
-          await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
-        } else if (firstWord === 'n') {
-          const modeArg = restText.toLowerCase();
-          if (modeArg === 'on' || modeArg === 'off') {
-            await updateGroupSetting(chatJid, 'nEnabled', modeArg === 'on');
-            await sock.sendMessage(chatJid, { text: `⚙️ Comando *.n* ahora está *${modeArg.toUpperCase()}*.` });
-            continue;
-          }
-          if (!cfg.settings.nEnabled) {
-            await sock.sendMessage(chatJid, { text: '⚠️ El comando *.n* está desactivado en este grupo.' });
-            continue;
-          }
-          if (!restText) {
-            await sock.sendMessage(chatJid, { text: '⚠️ Escribe el mensaje a notificar. Ejemplo: *.n Ofertas disponibles*' });
-            continue;
-          }
-          const metadata = await sock.groupMetadata(chatJid);
-          const mentions = metadata.participants.map((p) => p.id);
-          await sock.sendMessage(chatJid, {
-            text: `📢 *AVISO GENERAL*\n\n${restText}`,
-            mentions
-          });
-        } else if (firstWord === 'bienvenida') {
-          if (!restText) {
+          } else if (firstWord === 'despedida') {
+            if (!restText) {
+              await sock.sendMessage(chatJid, {
+                text: '⚠️ Escribe el mensaje cuando alguien sale por su cuenta. Ejemplo: *.despedida @{usuario} salió de {grupo}, que tenga mejor suerte.*'
+              });
+              continue;
+            }
+            await updateGroupMessage(chatJid, 'leaveMsg', restText);
             await sock.sendMessage(chatJid, {
-              text: '⚠️ Usa *.bienvenida on/off* o *.bienvenida [texto]*.\nEjemplo: *.bienvenida Bienvenido a {grupo}, @{usuario}!*'
+              text: `✅ Mensaje de despedida personalizado para este grupo:\n\n${restText}`
             });
-            continue;
-          }
-          const lowerArg = restText.toLowerCase();
-          if (lowerArg === 'on' || lowerArg === 'off') {
-            await updateGroupSetting(chatJid, 'bienvenida', lowerArg === 'on');
+          } else if (firstWord === 'antilink') {
+            const stateArg = restText.toLowerCase();
+            if (stateArg !== 'on' && stateArg !== 'off') {
+              await sock.sendMessage(chatJid, { text: '⚠️ Usa *.antilink on* o *.antilink off*.' });
+              continue;
+            }
+            await updateGroupSetting(chatJid, 'antilink', stateArg === 'on');
             await sock.sendMessage(chatJid, {
-              text: `⚡ Bienvenida/despedida/expulsión: *${lowerArg.toUpperCase()}*.`
+              text: `🛡️ Antilink en este grupo: *${stateArg.toUpperCase()}*.`
             });
-          } else {
-            await updateGroupMessage(chatJid, 'welcomeMsg', restText);
+          } else if (firstWord === 'sorteo') {
+            await startGroupSorteo(chatJid, restText);
             await sock.sendMessage(chatJid, {
-              text: `✅ Mensaje de bienvenida personalizado para este grupo:\n\n${restText}`
+              text: `🎁 *¡SORTEO ABIERTO!*\n${restText || 'Participa ahora'}\n\nEscribe *.entrar sorteo* para anotarte.`
             });
+          } else if (firstWord === 'ganador' && restText.toLowerCase().startsWith('sorteo')) {
+            const result = await pickGroupWinner(chatJid);
+            if (!result) {
+              await sock.sendMessage(chatJid, { text: '❌ No hay participantes registrados en el sorteo.' });
+            } else {
+              await sock.sendMessage(chatJid, {
+                text: `🏆 *¡GANADOR DEL SORTEO!*\n\n🎉 @${result.winner.split('@')[0]}\n📋 Sorteo: ${result.description}\n👥 Total de participantes: ${result.total}`,
+                mentions: [result.winner]
+              });
+            }
           }
-        } else if (firstWord === 'expulsado') {
-          if (!restText) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Escribe el mensaje cuando expulsan a alguien. Ejemplo: *.expulsado @{usuario} fue eliminado de {grupo}.*'
-            });
-            continue;
-          }
-          await updateGroupMessage(chatJid, 'kickMsg', restText);
-          await sock.sendMessage(chatJid, {
-            text: `✅ Mensaje de expulsión personalizado para este grupo:\n\n${restText}`
-          });
-        } else if (firstWord === 'despedida') {
-          if (!restText) {
-            await sock.sendMessage(chatJid, {
-              text: '⚠️ Escribe el mensaje cuando alguien sale por su cuenta. Ejemplo: *.despedida @{usuario} salió de {grupo}, que tenga mejor suerte.*'
-            });
-            continue;
-          }
-          await updateGroupMessage(chatJid, 'leaveMsg', restText);
-          await sock.sendMessage(chatJid, {
-            text: `✅ Mensaje de despedida personalizado para este grupo:\n\n${restText}`
-          });
-        } else if (firstWord === 'antilink') {
-          const stateArg = restText.toLowerCase();
-          if (stateArg !== 'on' && stateArg !== 'off') {
-            await sock.sendMessage(chatJid, { text: '⚠️ Usa *.antilink on* o *.antilink off*.' });
-            continue;
-          }
-          await updateGroupSetting(chatJid, 'antilink', stateArg === 'on');
-          await sock.sendMessage(chatJid, {
-            text: `🛡️ Antilink en este grupo: *${stateArg.toUpperCase()}*.`
-          });
-        } else if (firstWord === 'sorteo') {
-          await startGroupSorteo(chatJid, restText);
-          await sock.sendMessage(chatJid, {
-            text: `🎁 *¡SORTEO ABIERTO!*\n${restText || 'Participa ahora'}\n\nEscribe *.entrar sorteo* para anotarte.`
-          });
-        } else if (firstWord === 'ganador' && restText.toLowerCase().startsWith('sorteo')) {
-          const result = await pickGroupWinner(chatJid);
-          if (!result) {
-            await sock.sendMessage(chatJid, { text: '❌ No hay participantes registrados en el sorteo.' });
-          } else {
-            await sock.sendMessage(chatJid, {
-              text: `🏆 *¡GANADOR DEL SORTEO!*\n\n🎉 @${result.winner.split('@')[0]}\n📋 Sorteo: ${result.description}\n👥 Total de participantes: ${result.total}`,
-              mentions: [result.winner]
-            });
-          }
+        } catch (err) {
+          console.error('Error en comando de grupo:', firstWord, err?.message || err);
+          const text = isBotNotAdminError(err)
+            ? '⚠️ Para usar este comando primero tienes que agregarme como administrador del grupo. Solo así puedo usar funciones como .cerrar o .abrir.'
+            : '⚠️ No pude ejecutar ese comando, inténtalo de nuevo en un momento.';
+          try {
+            await sock.sendMessage(chatJid, { text });
+          } catch (_) {}
         }
       }
     }
