@@ -3,7 +3,21 @@
 // el bot contesta el aviso en vez de tumbarse el proceso.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isBotNotAdminError, phoneFromGroupParticipants } from '../privado-logica.js';
+import { isBotNotAdminError, phoneFromGroupParticipants, findGroupWithLid } from '../privado-logica.js';
+
+test('findGroupWithLid: encuentra el grupo donde está el LID (v11)', () => {
+  const groups = [
+    { id: '120363421354899707@g.us', participants: [{ id: '11111111111111@lid' }] },
+    { id: '120363403979514085@g.us', participants: [{ id: '58145737052244@lid' }, { id: '22222222222222@lid' }] },
+  ];
+  assert.equal(findGroupWithLid(groups, '58145737052244@lid'), '120363403979514085@g.us');
+});
+
+test('findGroupWithLid: LID que no está en ningún grupo devuelve null', () => {
+  const groups = [{ id: '120363421354899707@g.us', participants: [{ id: '11111111111111@lid' }] }];
+  assert.equal(findGroupWithLid(groups, '99999999999999@lid'), null);
+  assert.equal(findGroupWithLid([], '58145737052244@lid'), null);
+});
 
 test('phoneFromGroupParticipants: encuentra el teléfono por el LID', () => {
   const participants = [
