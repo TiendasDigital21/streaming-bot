@@ -15,17 +15,20 @@
     button.danger { background: #dc2626; }
     button.secondary { background: #334155; }
     button.secondary:hover { background: #475569; }
-    /* Layout del panel v4 (Rtj 2026-11-27 17:09): ordenado y sin
+    /* Layout del panel v5 (Rtj 2026-11-27 22:30): ordenado y sin
        conflictos entre botones, accesible con lector de pantalla.
-       Arriba: solo el formulario de registro (nombre, teléfono, enlace
-       y botón de aprobar grupo); sin botones de desconectar ni de pausa
-       en esa zona. El botón de Menú / Panel privado va a un lado del
-       botón de aprobar grupo (lateral izquierdo). Abajo: lista vertical
-       de grupos (uno debajo del otro, como escalerita); en cada fila,
-       al final en el lateral derecho, dos botones apilados: arriba
-       Desconectar definitivamente, abajo el botón Pausa/Activar (un
-       solo botón que cambia de nombre y de color: activo dice "Pausa",
-       pausado dice "Activar"). */
+       Primera sección: SOLO nombre del grupo o del dueño, enlace y
+       botón de aprobar/activar el bot; nada de nombre del bot, número
+       ni nombre del administrador ahí. El botón de Panel privado va a
+       un lado del botón de aprobar (lateral izquierdo) y abre la
+       ventana del privado. Abajo: lista vertical de grupos (uno debajo
+       del otro); en cada fila, al final en el lateral derecho, dos
+       botones pequeños apilados: arriba Desconectar definitivamente,
+       abajo el botón Pausa/Activar (un solo botón que cambia de nombre
+       y de color: activo dice "Pausa", pausado dice "Activar"). En el
+       panel privado, cada asistente tiene su botón de Pausa/Activar y
+       su botón de Borrar vinculación, que deja el lugar libre para
+       otro cliente. */
     .form-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     .groups-ul { list-style: none; margin: 0; padding: 0; }
     .owners-ul { list-style: none; margin: 0; padding: 0; }
@@ -68,12 +71,6 @@
       <input id="clientLabel" aria-label="Nombre del grupo o del dueño" placeholder="Ingresa el nombre del grupo o del dueño" />
       <label for="inviteLink">Enlace del grupo de WhatsApp</label>
       <input id="inviteLink" aria-label="Enlace del grupo de WhatsApp" placeholder="Ingresa la URL del grupo de WhatsApp, https://chat.whatsapp.com/..." />
-      <label for="ownerName">Nombre del administrador (opcional, para su asistente privado)</label>
-      <input id="ownerName" aria-label="Nombre del administrador" placeholder="Nombre de quien renta el bot" />
-      <label for="ownerNumber">Teléfono del administrador (opcional, para su asistente privado)</label>
-      <input id="ownerNumber" aria-label="Teléfono del administrador" placeholder="Ej. 529934076547" />
-      <label for="botName">Nombre del bot privado (opcional)</label>
-      <input id="botName" aria-label="Nombre del bot privado" placeholder="Ej. Asistente de Rtj" />
       <div class="form-actions">
         <button onclick="joinGroup()" aria-label="Unir y autorizar el bot en el grupo">Unir y Autorizar Grupo</button>
         <button class="secondary" onclick="openPrivModal()" aria-label="Abrir panel de bots de chat privado">Bots de chat privado</button>
@@ -99,13 +96,11 @@
       <p><strong>El panel manda:</strong> si el bot privado no está prendido aquí, el comando <strong>.activar</strong> no funciona en el chat (aunque el cliente lo mande). Es la puerta de pago: si el cliente no pagó, no se activa.</p>
       <label for="privOwnerName">Nombre del administrador</label>
       <input id="privOwnerName" aria-label="Nombre del administrador" placeholder="Nombre de quien renta el bot" />
-      <label for="privOwnerNumber">Teléfono del administrador</label>
-      <input id="privOwnerNumber" aria-label="Teléfono del administrador" placeholder="Ej. 529934076547" />
+      <label for="privOwnerNumber">Número de teléfono para vincular el bot privado</label>
+      <input id="privOwnerNumber" aria-label="Número de teléfono para vincular el bot privado" placeholder="Ingresa el número del bot privado que quieres vincular" />
       <label for="privBotName">Nombre del bot privado (opcional)</label>
-      <input id="privBotName" aria-label="Nombre del bot privado" placeholder="Ej. Asistente de Rtj" />
-      <label for="privGroupLink">Enlace del grupo de WhatsApp (opcional)</label>
-      <input id="privGroupLink" aria-label="Enlace del grupo de WhatsApp" placeholder="https://chat.whatsapp.com/..." />
-      <label><input type="checkbox" id="privPanelActive" checked style="width:auto; margin-right:6px;" /> Activar ahora desde el panel (interruptor maestro)</label>
+      <input id="privBotName" aria-label="Nombre del bot privado" placeholder="Nombre del bot privado" />
+      <label><input type="checkbox" id="privPanelActive" checked aria-label="Activar ahora desde el panel, interruptor maestro" style="width:auto; margin-right:6px;" /> Activar ahora desde el panel (interruptor maestro)</label>
       <p>Referencia: bot de grupo $40 · bot privado +$30 (los dos $70). Solo referencia, no es cobro automático.</p>
       <button onclick="registerOwner()" aria-label="Registrar asistente privado">Registrar asistente privado</button>
       <p id="privStatusMsg" aria-live="polite"></p>
@@ -186,7 +181,7 @@
               </div>
             </div>
             <div class="group-side" role="group" aria-label="Acciones del bot privado de ${name}">
-              <button class="danger" onclick="disconnectOwner('${encodeURIComponent(o.ownerNumber)}')" aria-label="Desconectar definitivamente el bot privado de ${name}">Desconectar</button>
+              <button class="danger" onclick="disconnectOwner('${encodeURIComponent(o.ownerNumber)}')" aria-label="Borrar la vinculación del bot privado de ${name}, deja el lugar libre para otro cliente">Borrar vinculación</button>
               <button class="${o.paused ? 'btn-activate' : 'btn-pause'}" onclick="toggleOwnerPause('${encodeURIComponent(o.ownerNumber)}', ${!o.paused})" aria-label="${o.paused ? 'Activar' : 'Pausar'} el bot privado de ${name}">${o.paused ? 'Activar' : 'Pausa'}</button>
             </div>
           </div>
@@ -224,25 +219,19 @@
     async function joinGroup() {
       const inviteLink = document.getElementById('inviteLink').value.trim();
       const clientLabel = document.getElementById('clientLabel').value.trim();
-      const ownerName = document.getElementById('ownerName').value.trim();
-      const ownerNumber = document.getElementById('ownerNumber').value.trim();
-      const botName = document.getElementById('botName').value.trim();
       const statusMsg = document.getElementById('statusMsg');
       statusMsg.textContent = 'Procesando...';
 
       const res = await fetch('/api/groups/join', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ inviteLink, clientLabel, ownerName, ownerNumber, botName })
+        body: JSON.stringify({ inviteLink, clientLabel })
       });
       const data = await res.json();
       if (data.ok) {
         statusMsg.textContent = 'Bot unido y autorizado en: ' + data.groupJid;
         document.getElementById('inviteLink').value = '';
         document.getElementById('clientLabel').value = '';
-        document.getElementById('ownerName').value = '';
-        document.getElementById('ownerNumber').value = '';
-        document.getElementById('botName').value = '';
         loadGroups();
       } else {
         statusMsg.textContent = 'Error: ' + (data.error || 'No se pudo unir');
@@ -253,7 +242,6 @@
       const ownerName = document.getElementById('privOwnerName').value.trim();
       const ownerNumber = document.getElementById('privOwnerNumber').value.trim();
       const botName = document.getElementById('privBotName').value.trim();
-      const groupLink = document.getElementById('privGroupLink').value.trim();
       const panelActive = document.getElementById('privPanelActive').checked;
       const statusMsg = document.getElementById('privStatusMsg');
       statusMsg.textContent = 'Procesando...';
@@ -261,7 +249,7 @@
       const res = await fetch('/api/owners/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ownerName, ownerNumber, groupJid: groupLink, botName, panelActive })
+        body: JSON.stringify({ ownerName, ownerNumber, botName, panelActive })
       });
       const data = await res.json();
       if (data.ok) {
@@ -269,7 +257,6 @@
         document.getElementById('privOwnerName').value = '';
         document.getElementById('privOwnerNumber').value = '';
         document.getElementById('privBotName').value = '';
-        document.getElementById('privGroupLink').value = '';
         loadOwners();
       } else {
         statusMsg.textContent = 'Error: ' + (data.error || 'No se pudo registrar');
@@ -326,7 +313,7 @@
     }
 
     async function disconnectOwner(encodedNumber) {
-      if (!confirm('¿Seguro que quieres desconectar este asistente privado para siempre?')) return;
+      if (!confirm('¿Seguro que quieres borrar la vinculación de este asistente privado para siempre? El lugar quedará libre para otro cliente.')) return;
       await fetch(`/api/owners/${encodedNumber}/disconnect`, { method: 'POST' });
       loadOwners();
     }

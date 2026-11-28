@@ -833,8 +833,10 @@ async function startBot() {
       watchPrivateFollowups(sock);
     } else if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      // Solo arreglo de conexión: mostrar el motivo real del cierre para poder diagnosticarlo.
+      // Fix (v5, 2026-11-27, igual que la Tienda): NO reconectar en 440
+      // (conflicto: otra instancia tomó la sesión) ni en 401, porque
+      // reconectar ahí crea un socket duplicado e invalida la sesión.
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 440 && statusCode !== 401;
       console.log('Conexión cerrada. Motivo:', lastDisconnect?.error?.message || 'sin detalle', '| Código:', statusCode, '| Reconectar:', shouldReconnect);
       if (shouldReconnect) {
         // Solo arreglo de conexión: esperar 5 segundos antes de reintentar, para no entrar en ciclo inmediato.
@@ -870,6 +872,9 @@ async function startBot() {
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
+    // Diagnóstico (v5, 2026-11-27): registrar cada mensaje entrante para
+    // saber si WhatsApp los está entregando al bot o no llegan.
+    console.log('📩 Mensaje entrante: tipo', type, '| cantidad', messages.length, '| chat', messages[0]?.key?.remoteJid || 'sin chat');
 
     for (const msg of messages) {
       if (!msg.message || msg.key.fromMe) continue;
@@ -878,7 +883,11 @@ async function startBot() {
       // Chats privados: los atiende el asistente privado (antes se ignoraban).
       if (!chatJid.endsWith('@g.us')) {
         if (chatJid.endsWith('@s.whatsapp.net')) {
-          await handlePrivateMessage(sock, msg);
+          try {
+            await handlePrivateMessage(sock, msg);
+          } catch (err) {
+            console.error('Error en mensaje privado:', chatJid, err?.message || err);
+          }
         }
         continue;
       }
