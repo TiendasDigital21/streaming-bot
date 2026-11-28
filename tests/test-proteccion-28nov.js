@@ -22,6 +22,21 @@ test('phoneFromGroupParticipants: LID que no está devuelve null', () => {
   assert.equal(phoneFromGroupParticipants(null, '58145737052244@lid'), null);
 });
 
+test('phoneFromGroupParticipants: busca en varios grupos hasta encontrarlo (v10)', () => {
+  // Simula lo que trae groupFetchAllParticipating: varios grupos, el LID
+  // del Business está en el segundo grupo, no en el primero.
+  const groups = {
+    '120363411939443774@g.us': { participants: [{ id: '11111111111111@lid', phoneNumber: '5211111111111' }] },
+    '120363415297277943@g.us': { participants: [{ id: '58145737052244@lid', phoneNumber: '529934076547' }] },
+  };
+  let found = null;
+  for (const g of Object.values(groups)) {
+    found = phoneFromGroupParticipants(g?.participants || [], '58145737052244@lid');
+    if (found) break;
+  }
+  assert.equal(found, '529934076547');
+});
+
 // El mensaje que el bot manda cuando el error es por no ser administrador.
 function adminRequiredReply(err) {
   return isBotNotAdminError(err)
