@@ -84,7 +84,8 @@ import {
   parseCatalogHtml,
   buildCatalogFromParsed,
   formatUrlImportSummary,
-  buildYouTubeLinkReply
+  buildYouTubeLinkReply,
+  phoneFromJid
 } from './privado-logica.js';
 import { usePgAuthState } from './pg-auth.js';
 
@@ -519,6 +520,19 @@ function startAdminPanelServer() {
 // El encendido/apagado en el chat es SOLO por comando de texto (.activar,
 // .apagar, .on, .off); no hay botones dentro de WhatsApp.
 
+// Intentar resolver el número de teléfono real de un LID con el mapa
+// interno de Baileys (si lo tiene aprendido). Devuelve null si no puede.
+async function phoneForLid(sock, lidJid) {
+  try {
+    const fn = sock.signalRepository?.lidMapping?.getPNForLID;
+    if (typeof fn === 'function') {
+      const pn = await fn.call(sock.signalRepository.lidMapping, lidJid);
+      if (pn) return String(pn).split('@')[0].replace(/\D/g, '');
+    }
+  } catch {}
+  return null;
+}
+
 // Busca de qué rentero es un cliente revisando los grupos registrados de
 // cada rentero. Solo se llama cuando el cliente no tiene conversación previa.
 async function findOwnerByGroupMembership(sock, clientNumber) {
@@ -527,7 +541,11 @@ async function findOwnerByGroupMembership(sock, clientNumber) {
     if (!owner.active || owner.paused || !owner.groupJid) continue;
     try {
       const metadata = await sock.groupMetadata(owner.groupJid);
-      const found = metadata.participants.find((p) => p.id.split('@')[0] === clientNumber);
+      const found = metadata.participants.find((p) => {
+        const pid = String(p.id || '').split('@')[0].replace(/\D/g, '');
+        const ppn = String(p.phoneNumber || '').replace(/\D/g, '');
+        return pid === clientNumber || (ppn && ppn === clientNumber);
+      });
       if (found) return owner;
     } catch (_) {}
   }
@@ -578,7 +596,14 @@ async function handleClientActivation(sock, msg, clientNumber) {
 
 async function handlePrivateMessage(sock, msg) {
   const chatJid = msg.key.remoteJid;
-  const clientNumber = chatJid.split('@')[0];
+  // El privado puede llegar como @lid (WhatsApp ya no siempre usa el
+  // número): resolver el teléfono real con remoteJidAlt y, si no lo
+  // trae, con el mapa LID de Baileys.
+  let clientNumber = phoneFromJid(chatJid, msg.key.remoteJidAlt);
+  if (chatJid.endsWith('@lid')) {
+    const pn = await phoneForLid(sock, chatJid);
+    if (pn) clientNumber = pn;
+  }
   const body = extractText(msg);
   const hasImage = Boolean(msg.message?.imageMessage);
   if (!body && !hasImage) return;
@@ -946,15 +971,16 @@ async function startBot() {
     if (type !== 'notify') return;
     // Diagnóstico (v5, 2026-11-27): registrar cada mensaje entrante para
     // saber si WhatsApp los está entregando al bot o no llegan.
-    console.log('📩 Mensaje entrante: tipo', type, '| cantidad', messages.length, '| chat', messages[0]?.key?.remoteJid || 'sin chat');
+    console.log('📩 Mensaje entrante: tipo', type, '| cantidad', messages.length, '| chat', messages[0]?.key?.remoteJid || 'sin chat', '| alt', messages[0]?.key?.remoteJidAlt || '');
 
     for (const msg of messages) {
       if (!msg.message || msg.key.fromMe) continue;
 
       const chatJid = msg.key.remoteJid;
       // Chats privados: los atiende el asistente privado (antes se ignoraban).
+      // Un privado puede llegar como @s.whatsapp.net o como @lid.
       if (!chatJid.endsWith('@g.us')) {
-        if (chatJid.endsWith('@s.whatsapp.net')) {
+        if (chatJid.endsWith('@s.whatsapp.net') || chatJid.endsWith('@lid')) {
           try {
             await handlePrivateMessage(sock, msg);
           } catch (err) {

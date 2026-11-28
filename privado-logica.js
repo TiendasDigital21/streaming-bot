@@ -79,6 +79,17 @@ export function platformLabel(key) {
 }
 
 // Normaliza texto: minúsculas, sin acentos, espacios simples.
+// Sacar el teléfono de un JID, prefiriendo el alternativo cuando el
+// principal es un LID (WhatsApp ya manda los privados como @lid y el
+// número real viene en remoteJidAlt). Puro, sin Baileys.
+export function phoneFromJid(jid, altJid) {
+  const pick = (j) => String(j || '').split('@')[0].replace(/\D/g, '');
+  if (altJid && String(altJid).endsWith('@s.whatsapp.net')) return pick(altJid);
+  if (jid && String(jid).endsWith('@s.whatsapp.net')) return pick(jid);
+  if (altJid) return pick(altJid);
+  return pick(jid);
+}
+
 export function norm(str) {
   return String(str || '')
     .toLowerCase()
