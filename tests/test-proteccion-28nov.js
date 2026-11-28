@@ -3,7 +3,24 @@
 // el bot contesta el aviso en vez de tumbarse el proceso.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isBotNotAdminError } from '../privado-logica.js';
+import { isBotNotAdminError, phoneFromGroupParticipants } from '../privado-logica.js';
+
+test('phoneFromGroupParticipants: encuentra el teléfono por el LID', () => {
+  const participants = [
+    { id: '58145737052244@lid', phoneNumber: '529934076547' },
+    { id: '84276083171546@lid', phoneNumber: '9931813099' },
+    { id: '529931633521@s.whatsapp.net', phoneNumber: '529931633521' },
+  ];
+  assert.equal(phoneFromGroupParticipants(participants, '58145737052244@lid'), '529934076547');
+  assert.equal(phoneFromGroupParticipants(participants, '84276083171546@lid'), '9931813099');
+});
+
+test('phoneFromGroupParticipants: LID que no está devuelve null', () => {
+  const participants = [{ id: '58145737052244@lid', phoneNumber: '529934076547' }];
+  assert.equal(phoneFromGroupParticipants(participants, '11111111111111@lid'), null);
+  assert.equal(phoneFromGroupParticipants([], '58145737052244@lid'), null);
+  assert.equal(phoneFromGroupParticipants(null, '58145737052244@lid'), null);
+});
 
 // El mensaje que el bot manda cuando el error es por no ser administrador.
 function adminRequiredReply(err) {
