@@ -174,6 +174,8 @@ Por favor lee toda la información de .ayuda 1 para que entiendas todos y cada u
 // administradores y no muestra la lista.
 const ADMIN_MENU_TEXT = `⚡ *STREAMING BOT — COMANDOS PARA ADMINISTRADORES*
 
+Por favor lee toda la información de .ayuda 2 para que entiendas todos y cada uno de los comandos.
+
 ⚡ .abrir — Abrir el grupo ahora
 ⚡ .abrir en [tiempo] — Abrir al cumplir el tiempo (ej. .abrir en 10h)
 ⚡ .cerrar — Cerrar el grupo ahora
@@ -212,7 +214,8 @@ const ADMIN_MENU_TEXT = `⚡ *STREAMING BOT — COMANDOS PARA ADMINISTRADORES*
 ⚡ .códigos [info] — Personalizar códigos
 ⚡ .iptv [info] — Personalizar IPTV
 ⚡ .sorteo [descripción] — Abrir sorteo
-⚡ .ganador sorteo — Elegir ganador al azar`;
+⚡ .ganador sorteo — Elegir ganador al azar
+⚡ .ayuda 2 — Ver cómo funciona cada comando de administradores`;
 
 // Ayuda de clientes (.ayuda 1): explica para qué sirve cada comando y
 // cómo enviarlo.
