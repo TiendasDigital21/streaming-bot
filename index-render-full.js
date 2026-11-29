@@ -560,6 +560,16 @@ function startAdminPanelServer() {
     // contenido y el bot los ignora en silencio. Solo manda un saludo
     // fijo y solo a un LID que ya está enlazado en privado_lid_links
     // (rentero registrado), nunca a un número arbitrario.
+    // v13.2 (29 nov 2026): el saludo de v13.1 se mandó (ok:true) pero el
+    // Business NO lo recibió: el bot lo cifró con la sesión rota que
+    // tenía guardada, la que se va cerrando y recreando con cada mensaje
+    // que llega ("Closing open session in favor of incoming prekey
+    // bundle"). Por eso ahora se borra PRIMERO la sesión de ese LID (y
+    // la de su número, por si Baileys la guarda bajo el teléfono) y
+    // luego se manda el saludo: sin sesión guardada Baileys pide las
+    // prekeys actuales del servidor y el saludo sale como mensaje prekey
+    // nuevo, que el Business sí puede abrir. Además el envío ahora queda
+    // registrado en los logs (v13.1 no dejaba rastro).
     if (req.method === 'POST' && urlPath === '/api/session-ping') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; });
@@ -580,9 +590,15 @@ function startAdminPanelServer() {
             res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
             return res.end(JSON.stringify({ error: 'El bot no está conectado' }));
           }
-          await activeSocket.sendMessage(`${digits}@lid`, { text: 'Hola, soy tu asistente. Ya estoy conectado y listo.' });
+          // v13.2: borrar la sesión rota ANTES de mandar el saludo, para
+          // que salga como mensaje prekey nuevo y el rentero lo pueda abrir.
+          const deletedLid = await resetSignalSession(digits);
+          const deletedPhone = link.phone ? await resetSignalSession(link.phone) : 0;
+          console.log('📤 session-ping: sesiones borradas antes del saludo | LID', digits, ':', deletedLid, '| teléfono', link.phone || '-', ':', deletedPhone);
+          const sent = await activeSocket.sendMessage(`${digits}@lid`, { text: 'Hola, soy tu asistente. Ya estoy conectado y listo.' });
+          console.log('📤 session-ping: saludo enviado a LID', digits, '| id:', sent?.key?.id || 'sin id');
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          return res.end(JSON.stringify({ ok: true, sentTo: digits }));
+          return res.end(JSON.stringify({ ok: true, sentTo: digits, sessionsDeleted: { lid: deletedLid, phone: deletedPhone } }));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ error: err?.message || String(err) }));
