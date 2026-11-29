@@ -98,6 +98,8 @@ import {
   withGroupFooter,
   resolveLidPhone,
   BrokenSessionTracker,
+  SentMessageCache,
+  wrapSendMessageForRetryCache,
   sendWithRetry
 } from './privado-logica.js';
 import { usePgAuthState, resetSignalSessionForLid } from './pg-auth.js';
@@ -118,6 +120,13 @@ async function sendGroupMessage(sock, groupJid, content) {
 // Cuando un privado @lid llega sin contenido tres veces seguidas, la sesión
 // con ese remitente está rota y se reinicia solo ella.
 const brokenSessionTracker = new BrokenSessionTracker();
+
+// Caché de mensajes enviados para reintentos (v13.8): cuando el teléfono
+// de alguien no puede abrir una respuesta del bot ("Esperando mensaje"),
+// pide que se la vuelvan a mandar y Baileys la reenvía con sesión nueva
+// y clave de grupo fresca — pero solo si getMessage devuelve el mensaje.
+// Se llena envolviendo sock.sendMessage al crear el socket.
+const sentMessageCache = new SentMessageCache(256);
 
 // Reinicio de sesión Signal para un LID (v12). En Render (PostgreSQL)
 // borra SOLO las llaves 'session-<lid>.*' de wa_auth; sin DATABASE_URL
@@ -1293,10 +1302,17 @@ async function startBot() {
     version,
     logger: pino({ level: 'silent' }),
     auth: state,
-    browser: ['Ubuntu', 'Chrome', '120.0.0']
+    browser: ['Ubuntu', 'Chrome', '120.0.0'],
+    // v13.8: sin getMessage, Baileys no puede reenviar un mensaje cuando
+    // el teléfono del otro pide reintento ("Esperando mensaje") y el
+    // reintento falla en silencio. El caché guarda los últimos 256 envíos.
+    getMessage: (key) => sentMessageCache.getMessage(key)
   });
 
   activeSocket = sock;
+
+  // v13.8: guardar cada mensaje enviado en el caché de reintentos.
+  wrapSendMessageForRetryCache(sock, sentMessageCache);
 
   sock.ev.on('creds.update', saveCreds);
 

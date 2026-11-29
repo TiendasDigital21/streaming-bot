@@ -247,6 +247,73 @@ export class BrokenSessionTracker {
   }
 }
 
+// Caché de mensajes enviados para que Baileys pueda reenviarlos cuando un
+// teléfono pide reintento (v13.8, 29 nov 2026): cuando un miembro de un
+// grupo no puede descifrar la respuesta del bot ("Esperando mensaje"), su
+// teléfono manda un recibo de reintento y Baileys vuelve a mandar el
+// mensaje con una sesión nueva y una clave de grupo fresca — PERO solo si
+// getMessage devuelve el mensaje original. Baileys trae getMessage =
+// async () => undefined por defecto y el bot no lo configuraba, así que
+// el reintento fallaba en silencio ("message not available") y el
+// "Esperando mensaje" nunca se arreglaba solo. Este caché guarda los
+// últimos 256 mensajes enviados (lo que el propio Baileys sugiere) y se
+// le pasa al socket como getMessage; cada envío se guarda envolviendo
+// sock.sendMessage (ver wrapSendMessageForRetryCache).
+export class SentMessageCache {
+  constructor(maxSize = 256) {
+    this.maxSize = Math.max(1, maxSize);
+    this.byId = new Map();
+  }
+
+  // Guarda un mensaje enviado (tal como lo devuelve sock.sendMessage).
+  // Solo guarda si trae id y contenido; si el id ya estaba, lo refresca.
+  // Devuelve true si quedó guardado.
+  add(sent) {
+    const id = sent?.key?.id;
+    const message = sent?.message;
+    if (!id || !message) return false;
+    if (this.byId.has(id)) this.byId.delete(id);
+    this.byId.set(id, message);
+    while (this.byId.size > this.maxSize) {
+      const oldest = this.byId.keys().next().value;
+      this.byId.delete(oldest);
+    }
+    return true;
+  }
+
+  // El mensaje enviado con ese id (key es un proto.IMessageKey de Baileys
+  // o un string con el id), o undefined si ya no está en el caché.
+  get(key) {
+    const id = typeof key === 'string' ? key : key?.id;
+    if (!id) return undefined;
+    return this.byId.get(id);
+  }
+
+  // Función para Baileys (getMessage): devuelve el mensaje enviado con
+  // ese id para que Baileys lo vuelva a mandar en un reintento.
+  async getMessage(key) {
+    return this.get(key);
+  }
+
+  get size() {
+    return this.byId.size;
+  }
+}
+
+// Envuelve sock.sendMessage para guardar cada mensaje enviado en el caché
+// de reintentos (v13.8). El envío sigue igual (si falla, el error se
+// propaga tal cual, para que sendWithRetry lo reintente); solo se guarda
+// cuando el envío salió bien. Devuelve el sendMessage envuelto.
+export function wrapSendMessageForRetryCache(sock, cache) {
+  const orig = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (jid, content, options) => {
+    const sent = await orig(jid, content, options);
+    cache.add(sent);
+    return sent;
+  };
+  return sock.sendMessage;
+}
+
 // ¿Esta llave de wa_auth es una sesión Signal de este LID? Puro, testeable.
 export function isSignalSessionKeyForLid(key, lid) {
   const digits = String(lid || '').split('@')[0].replace(/\D/g, '');
