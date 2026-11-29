@@ -553,6 +553,44 @@ function startAdminPanelServer() {
       return res.end(JSON.stringify({ code: lastPairingCode, phone: PHONE_NUMBER }));
     }
 
+    // Establecer sesión Signal con un LID conocido (v13.1, 29 nov 2026):
+    // cuando se borra la sesión de un rentero (RESET_SIGNAL_LID), el bot
+    // debe mandarle un mensaje PRIMERO para que el rentero vuelva a
+    // cifrar con la sesión nueva; si no, sus mensajes llegan sin
+    // contenido y el bot los ignora en silencio. Solo manda un saludo
+    // fijo y solo a un LID que ya está enlazado en privado_lid_links
+    // (rentero registrado), nunca a un número arbitrario.
+    if (req.method === 'POST' && urlPath === '/api/session-ping') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', async () => {
+        try {
+          const { lid } = JSON.parse(body || '{}');
+          const digits = String(lid || '').replace(/\D/g, '');
+          if (!digits) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'Falta el LID' }));
+          }
+          const link = await getLidLink(digits);
+          if (!link) {
+            res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'Ese LID no está enlazado a ningún rentero' }));
+          }
+          if (!activeSocket) {
+            res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'El bot no está conectado' }));
+          }
+          await activeSocket.sendMessage(`${digits}@lid`, { text: 'Hola, soy tu asistente. Ya estoy conectado y listo.' });
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: true, sentTo: digits }));
+        } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ error: err?.message || String(err) }));
+        }
+      });
+      return;
+    }
+
     // Registro del asistente privado: el admin pone su nombre y su número
     // de teléfono (con el que se registró) y el enlace del grupo.
     // panelActive (opcional, del checkbox "Activar ahora desde el panel"):
