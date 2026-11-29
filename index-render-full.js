@@ -130,6 +130,7 @@ const PANEL_PORT = Number(process.env.PANEL_PORT || 3000);
 
 let activeSocket = null;
 let pairingRequested = false; // Solo arreglo de conexión: pedir el código una sola vez por intento.
+let lastPairingCode = null; // v12.1 (28 nov 2026): último código de vinculación pedido; lo expone /api/pairing-code para que Nena lo lea sin entrar a los logs de Render (el navegador no lo reporta). Se borra al vincularse (creds.update) y solo vale mientras el bot esté sin sesión.
 
 const INFO_KEYS = {
   pago: 'pago',
@@ -470,6 +471,15 @@ function startAdminPanelServer() {
     if (req.method === 'GET' && urlPath === '/api/lid-links') {
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       return res.end(JSON.stringify({ links: await listLidLinks() }));
+    }
+
+    // Código de vinculación actual (v12.1, 28 nov 2026): el bot lo pide al
+    // arrancar sin sesión y lo guarda en memoria. Solo lectura; sirve para
+    // que Nena lo lea y se lo pase a Rtj sin entrar a los logs de Render.
+    // Cuando el bot se vincula (creds.update) el código deja de valer.
+    if (req.method === 'GET' && urlPath === '/api/pairing-code') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ code: lastPairingCode, phone: PHONE_NUMBER }));
     }
 
     // Registro del asistente privado: el admin pone su nombre y su número
@@ -983,6 +993,7 @@ async function startBot() {
       pairingRequested = true;
       try {
         const code = await sock.requestPairingCode(PHONE_NUMBER);
+        lastPairingCode = code;
         console.log(`\n🔑 Código de vinculación para ${PHONE_NUMBER}: ${code}\n`);
       } catch (err) {
         pairingRequested = false;
@@ -990,6 +1001,7 @@ async function startBot() {
       }
     }
     if (connection === 'open') {
+      lastPairingCode = null; // v12.1: ya vinculado, el código deja de valer.
       console.log('✅ STREAMING BOT conectado y listo.');
       watchCountdowns(sock);
       watchPrivateFollowups(sock);
