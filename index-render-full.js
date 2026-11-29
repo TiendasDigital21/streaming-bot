@@ -71,6 +71,9 @@ import {
   parseAdminCommand,
   resolveOwnerForClient,
   resolveSelfToggleCommand,
+  getQuotedMessage,
+  numberCandidates,
+  extractQAPairFromQuote,
   decideClientReply,
   canPrivateBotReply,
   buildClientActivatedReply,
@@ -840,6 +843,102 @@ async function handleSelfToggle(sock, msg) {
   });
 }
 
+// .guardar CITANDO un mensaje (v13.7, Rtj 2026-11-29 13:12): Rtj cita
+// SU respuesta en el chat del cliente y manda .guardar; el bot guarda
+// el par pregunta-respuesta en lo aprendido para responder como él,
+// con su tono humano y amable y los precios correctos. Como el
+// .recargar de la Tienda (que cita el mensaje del cliente).
+// Solo en el chat del cliente desde el propio número.
+async function handleSelfGuardar(sock, msg, clientNumber) {
+  const chatJid = msg.key.remoteJid;
+  const quoted = getQuotedMessage(msg);
+  if (!quoted || !quoted.text) {
+    await sock.sendMessage(chatJid, { text: '⚠️ Para enseñarme una respuesta, mantén presionado tu mensaje con la respuesta, dale Responder y envía *.guardar*. O usa *.guardar <número>* para guardar toda la conversación.' });
+    return;
+  }
+  // El cliente de este chat lo atiende el rentero que le toca (misma
+  // regla que en handlePrivateMessage).
+  const allConvs = await listAllConversations();
+  const defaultOwner = await getDefaultOwner();
+  const groupOwner = await findOwnerByGroupMembership(sock, clientNumber);
+  const routed = resolveOwnerForClient({
+    clientNumber,
+    conversations: allConvs,
+    groupMemberships: groupOwner ? [{ ownerNumber: groupOwner.ownerNumber, members: [clientNumber] }] : [],
+    defaultOwner: defaultOwner ? defaultOwner.ownerNumber : null
+  });
+  if (!routed.ownerNumber) return;
+  const conv = await getConversation(routed.ownerNumber, clientNumber);
+  // ¿El mensaje citado es del cliente (una pregunta) o de Rtj/del bot
+  // (una respuesta)? El participante puede venir como LID: resolverlo.
+  let quotedDigits = String(quoted.participantJid || '').split('@')[0].replace(/\D/g, '');
+  if (quoted.participantJid && String(quoted.participantJid).endsWith('@lid')) {
+    const pn = await phoneForLid(sock, quoted.participantJid);
+    if (pn) quotedDigits = String(pn).replace(/\D/g, '');
+  }
+  const clientDigits = String(clientNumber).replace(/\D/g, '');
+  const quotedFromClient = Boolean(quotedDigits) && numberCandidates(quotedDigits).includes(clientDigits);
+  const pair = extractQAPairFromQuote({ quotedText: quoted.text, quotedFromClient, transcript: conv?.transcript || [] });
+  if (!pair || !pair.question || !pair.answer) {
+    await sock.sendMessage(chatJid, { text: '⚠️ No encontré la pregunta y la respuesta para guardar. Cita TU respuesta con *.guardar* (la que le mandaste al cliente) y la guardo con su pregunta.' });
+    return;
+  }
+  const entry = await addKnowledge(routed.ownerNumber, pair.question, pair.answer);
+  await sock.sendMessage(chatJid, {
+    text: entry
+      ? `✅ Guardado. Ya respondo así cuando me pregunten eso:\n"${pair.question}"\n→ "${pair.answer}"`
+      : '⚠️ No se pudo guardar esa respuesta.'
+  });
+}
+
+// Comandos del dueño desde su PROPIO NÚMERO (v13.6+v13.7): Rtj atiende
+// a un cliente en un chat del 9931813099 y el bot le contesta ahí. Desde
+// ese número, el bot sí atiende comandos del dueño, aunque el resto de
+// los mensajes del propio número se sigue ignorando (el bot no debe
+// contestarse a sí mismo ni tomar las palabras de Rtj como si fueran
+// del cliente).
+// - En el chat CONSIGO MISMO (el auto-chat con el 9931813099): TODOS los
+//   comandos de admin (.stock, .pago, .guardar, .ver, .conversaciones,
+//   .url...) operan sobre el dueño por defecto (el Business), que es el
+//   asistente que ven los clientes. Así Rtj ya no depende del Business.
+// - En el chat de un CLIENTE: solo .apagar/.activar (v13.6, para que el
+//   bot deje de contestarle y Rtj lo atienda) y .guardar citando un
+//   mensaje (v13.7, para enseñarle al bot cómo responde Rtj).
+// En grupos no se atiende nada del propio número (la lógica de grupos
+// queda TAL CUAL, como pidió Rtj).
+async function handleSelfMessage(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  if (chatJid.endsWith('@g.us')) return;
+  if (!chatJid.endsWith('@s.whatsapp.net') && !chatJid.endsWith('@lid')) return;
+  const body = extractText(msg);
+  if (!body || !body.trim().startsWith('.')) return;
+  const parsed = parseAdminCommand(body);
+  if (!parsed) return;
+  const botDigits = String(PHONE_NUMBER).replace(/\D/g, '');
+  let clientNumber = phoneFromJid(chatJid, msg.key.remoteJidAlt);
+  if (chatJid.endsWith('@lid')) {
+    const pn = await phoneForLid(sock, chatJid);
+    if (pn) clientNumber = pn;
+  }
+  const clientDigits = String(clientNumber).replace(/\D/g, '');
+  const isSelfChat = numberCandidates(clientDigits).includes(botDigits) ||
+    numberCandidates(botDigits).includes(clientDigits);
+  if (isSelfChat) {
+    const def = await getDefaultOwner();
+    if (!def) return;
+    await handlePrivateAdminCommand(sock, msg, def.ownerNumber, parsed);
+    return;
+  }
+  if (parsed.cmd === 'activar' || parsed.cmd === 'apagar') {
+    await handleSelfToggle(sock, msg);
+    return;
+  }
+  if (parsed.cmd === 'guardar') {
+    await handleSelfGuardar(sock, msg, clientNumber);
+    return;
+  }
+}
+
 async function handlePrivateMessage(sock, msg) {
   const chatJid = msg.key.remoteJid;
   // El privado puede llegar como @lid (WhatsApp ya no siempre usa el
@@ -927,6 +1026,31 @@ async function handlePrivateMessage(sock, msg) {
     comboOffered: result.comboOffered,
     clientName: conv.clientName || msg.pushName || ''
   });
+}
+
+// Búsqueda tolerante de una conversación para el admin (v13.7): prueba
+// el número como viene, con/sin 52 y 521 (Rtj escribe 9931633521 pero la
+// base guarda 529931633521) y, si quien pregunta es el dueño por defecto
+// (Rtj, que tiene varios números registrados), busca también bajo sus
+// otros renteros. Un rentero normal solo ve lo suyo.
+// Devuelve { conv, ownerNumber } o null.
+async function findConversationForAdmin(ownerNumber, target) {
+  const candidates = numberCandidates(target);
+  for (const c of candidates) {
+    const conv = await getConversation(ownerNumber, c);
+    if (conv) return { conv, ownerNumber };
+  }
+  const def = await getDefaultOwner();
+  const digits = (n) => String(n || '').replace(/\D/g, '');
+  if (def && digits(ownerNumber) === digits(def.ownerNumber)) {
+    const all = await listAllConversations();
+    for (const conv of all) {
+      if (conv && candidates.includes(digits(conv.clientNumber))) {
+        return { conv, ownerNumber: conv.ownerNumber };
+      }
+    }
+  }
+  return null;
 }
 
 // Comandos del admin en privado: .activar/.apagar (.on/.off), .stock,
@@ -1074,7 +1198,8 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
   }
   if (cmd === 'ver') {
     const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
-    const conv = target ? await getConversation(ownerNumber, target) : null;
+    const found = target ? await findConversationForAdmin(ownerNumber, target) : null;
+    const conv = found?.conv || null;
     if (!conv) {
       await sock.sendMessage(chatJid, { text: '❌ No encontré una conversación con ese número. Usa *.conversaciones* para ver la lista.' });
       return;
@@ -1086,7 +1211,8 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
     const parts = String(arg || '').split(/\s+/);
     const target = (parts[0] || '').replace(/\D/g, '');
     const spec = parts.slice(1).join(' ');
-    const ok = target && spec ? await deleteTranscriptLine(ownerNumber, target, spec) : false;
+    const found = target ? await findConversationForAdmin(ownerNumber, target) : null;
+    const ok = found && spec ? await deleteTranscriptLine(found.ownerNumber, target, spec) : false;
     await sock.sendMessage(chatJid, { text: ok ? `✅ Borré la línea ${spec} de la conversación con ${target}. Eso ya no lo aprenderá el bot.` : '⚠️ Usa *.borrar <número> <línea>* o *.borrar <número> <desde>-<hasta>*. Ejemplo: *.borrar 521234567890 3* o *.borrar 521234567890 2-4*.' });
     return;
   }
@@ -1105,7 +1231,8 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
   }
   if (cmd === 'guardar') {
     const target = String(arg || '').split(/\s+/)[0].replace(/\D/g, '');
-    const conv = target ? await getConversation(ownerNumber, target) : null;
+    const found = target ? await findConversationForAdmin(ownerNumber, target) : null;
+    const conv = found?.conv || null;
     if (!conv) {
       await sock.sendMessage(chatJid, { text: '❌ No encontré una conversación con ese número. Usa *.conversaciones* para ver la lista.' });
       return;
@@ -1113,10 +1240,10 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
     const pairs = extractQAPairs(conv.transcript || []);
     let saved = 0;
     for (const p of pairs) {
-      const entry = await addKnowledge(ownerNumber, p.question, p.answer);
+      const entry = await addKnowledge(found.ownerNumber, p.question, p.answer);
       if (entry) saved++;
     }
-    await saveConversation(ownerNumber, { ...conv, savedAt: Date.now() });
+    await saveConversation(found.ownerNumber, { ...conv, savedAt: Date.now() });
     await sock.sendMessage(chatJid, {
       text: saved
         ? `✅ Guardé ${saved} respuesta${saved === 1 ? '' : 's'} de la conversación con ${target}. Tu asistente ya responde así a los siguientes clientes.`
@@ -1279,15 +1406,16 @@ async function startBot() {
         }
         continue;
       }
-      // v13.6: el dueño manda .apagar/.activar desde el propio número
-      // del bot (9931813099) en el chat de un cliente para apagar el bot
-      // en ese chat y atenderlo él. Solo esos comandos se atienden; el
-      // resto de los mensajes del propio número se sigue ignorando.
+      // v13.6+v13.7: el dueño manda comandos desde el propio número
+      // del bot (9931813099): .apagar/.activar en el chat de un cliente,
+      // .guardar citando una respuesta, y todos los comandos de admin
+      // en su chat consigo mismo. El resto de los mensajes del propio
+      // número se sigue ignorando.
       if (msg.key.fromMe) {
         try {
-          await handleSelfToggle(sock, msg);
+          await handleSelfMessage(sock, msg);
         } catch (err) {
-          console.error('Error en apagado desde el propio número:', err?.message || err);
+          console.error('Error en comando desde el propio número:', err?.message || err);
         }
         continue;
       }

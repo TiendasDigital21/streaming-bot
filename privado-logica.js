@@ -90,6 +90,39 @@ export function phoneFromJid(jid, altJid) {
   return pick(jid);
 }
 
+// Variantes de un número de teléfono para búsquedas tolerantes (v13.7):
+// la base guarda el número con 52 (529931633521) pero Rtj escribe sin
+// 52 (9931633521), y el respaldo viejo trae 521. Devuelve los dígitos
+// únicos en todas sus formas para probarlas al buscar una conversación.
+export function numberCandidates(n) {
+  const digits = String(n || '').replace(/\D/g, '');
+  if (!digits) return [];
+  const out = [digits];
+  if (digits.startsWith('521') && digits.length === 13) out.push(`52${digits.slice(3)}`);
+  if (digits.startsWith('52') && digits.length === 12) out.push(digits.slice(2));
+  if (digits.length === 10) out.push(`52${digits}`);
+  return [...new Set(out)];
+}
+
+// Mensaje citado (responder a un mensaje) en Baileys (v13.7): el admin
+// cita un mensaje y manda .guardar, como el .recargar de la Tienda
+// (que cita el mensaje del cliente). Devuelve { text, participantJid }
+// o null si el mensaje no cita a nadie. El texto citado puede venir
+// como conversation, extendedTextMessage, o caption de imagen/video/
+// documento.
+export function getQuotedMessage(msg) {
+  const ctx = msg?.message?.extendedTextMessage?.contextInfo;
+  if (!ctx?.quotedMessage) return null;
+  const q = ctx.quotedMessage;
+  const text =
+    (typeof q.conversation === 'string' ? q.conversation : '') ||
+    (typeof q.extendedTextMessage?.text === 'string' ? q.extendedTextMessage.text : '') ||
+    (typeof q.imageMessage?.caption === 'string' ? q.imageMessage.caption : '') ||
+    (typeof q.videoMessage?.caption === 'string' ? q.videoMessage.caption : '') ||
+    (typeof q.documentMessage?.caption === 'string' ? q.documentMessage.caption : '');
+  return { text: String(text || '').trim(), participantJid: ctx.participant || null };
+}
+
 // ¿El error es porque el bot no es administrador del grupo? WhatsApp
 // devuelve 403 / not-authorized cuando groupSettingUpdate o
 // groupParticipantsUpdate los pide alguien que no es admin del grupo.
@@ -393,16 +426,25 @@ export function comboPlatformsLabel() {
 // Recomendación de combo cuando el cliente mencionó 1 plataforma.
 // Solo menciona los tamaños que el admin sí subió; si no subió combos,
 // devuelve null y el bot no recomienda nada (no inventa precios).
-export function buildComboRecommendation(mentionedKeys, prices) {
+export function buildComboRecommendation(mentionedKeys, prices, namedCombos = []) {
   const sizes = [2, 3, 4].filter((n) => prices[n] != null);
   if (!sizes.length) return null;
   const labels = mentionedKeys.map(platformLabel).join(', ');
   const inCombo = mentionedKeys.filter((k) => COMBO_PLATFORMS.includes(k));
   const base = inCombo.length ? inCombo.map(platformLabel).join(', ') : labels;
   const offers = sizes.map((n) => `el combo de *${n} plataformas* te sale en *$${prices[n]}*`).join(' y ');
-  return `💡 *Te conviene el combo:* ${offers}.\n` +
+  let out = `💡 *Te conviene el combo:* ${offers}.\n` +
     `El combo incluye ${base} y las demás a elegir entre ${comboPlatformsLabel()}.\n` +
     `¿Te armo un combo o prefieres solo ${labels}?`;
+  // v13.7: nombrar los combos que sí tiene el admin, con sus plataformas
+  // y precios (Rtj 2026-11-29: el bot decía "de 2, 3 o 4 plataformas"
+  // pero no decía CUÁLES plataformas trae cada combo).
+  const named = (namedCombos || []).filter((c) => c && c.items?.length && c.price != null);
+  if (named.length) {
+    const lines = named.map((c) => `• ${c.name} (${c.items.join(' + ')}): *$${c.price}*`);
+    out += `\n\n🎁 *Estos son los combos que tengo:*\n${lines.join('\n')}`;
+  }
+  return out;
 }
 
 // Oferta de combo cuando el cliente ya dijo 2, 3 o 4 plataformas.
@@ -796,6 +838,36 @@ export function extractQAPairs(transcript) {
   return pairs;
 }
 
+// Par pregunta-respuesta a partir de un mensaje CITADO (v13.7, .guardar
+// citando, Rtj 2026-11-29 13:12): Rtj cita SU respuesta y manda .guardar.
+// La respuesta es el texto citado y la pregunta es el último mensaje del
+// cliente en la conversación. Si cita la PREGUNTA del cliente, la
+// respuesta es el siguiente mensaje del bot/admin después de ella en la
+// conversación; si no hay (porque Rtj la contestó a mano y eso no queda
+// en la conversación), answer es null y hay que citar la respuesta.
+// transcript: [{ role: 'client'|'bot'|'admin', text }].
+// Devuelve { question, answer } o null si no hay con qué armar el par.
+export function extractQAPairFromQuote({ quotedText, quotedFromClient, transcript }) {
+  const q = String(quotedText || '').trim();
+  const msgs = (transcript || []).filter((m) => m && String(m.text || '').trim());
+  if (!q || !msgs.length) return null;
+  if (quotedFromClient) {
+    const idx = msgs.findIndex((m) => m.role === 'client' && norm(m.text) === norm(q));
+    if (idx < 0) return { question: q, answer: null };
+    for (let i = idx + 1; i < msgs.length; i++) {
+      if (msgs[i].role === 'bot' || msgs[i].role === 'admin') {
+        return { question: q, answer: String(msgs[i].text).trim() };
+      }
+    }
+    return { question: q, answer: null };
+  }
+  const answer = q;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role === 'client') return { question: String(msgs[i].text).trim(), answer };
+  }
+  return null;
+}
+
 // ---- .url (comando OCULTO, solo para el administrador) ----
 // .url [espacio] [URL]: el admin le manda una URL al bot y el bot la lee
 // para cargar información. NO aparece en ningún menú ni ayuda del cliente:
@@ -1174,7 +1246,10 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
         const offer = buildComboOffer(mentioned, prices);
         if (offer) out.replies.push(offer);
       } else {
-        const rec = buildComboRecommendation(mentioned, prices);
+        // v13.7: pasar los combos nombrados para que la recomendación
+        // diga CUÁLES plataformas trae cada combo, no solo el tamaño.
+        const namedCombos = parseComboList(`${catalog.combos || ''}\n${catalog.stock || ''}`).named;
+        const rec = buildComboRecommendation(mentioned, prices, namedCombos);
         if (rec) out.replies.push(rec);
       }
       out.comboOffered = true;
