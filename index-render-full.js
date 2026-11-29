@@ -1467,9 +1467,24 @@ async function startBot() {
             }
             const metadata = await sock.groupMetadata(chatJid);
             const mentions = metadata.participants.map((p) => p.id);
+            // v13.3 (Rtj 2026-11-29): el .n cita un mensaje falso de Estado
+            // para que arriba salga el recuadro verificado "StreaminBot /
+            // No mandar mensajes, soy un bot" y debajo el aviso con las
+            // menciones ocultas. Solo afecta al .n.
+            const mensajeFalso = {
+              key: {
+                remoteJid: 'status@broadcast',
+                fromMe: false,
+                participant: '0@s.whatsapp.net'
+              },
+              message: {
+                conversation: 'StreaminBot\nNo mandar mensajes, soy un bot'
+              }
+            };
             await sendGroupMessage(sock, chatJid, {
               text: `📢 *AVISO GENERAL*\n\n${restText}`,
-              mentions
+              mentions,
+              quoted: mensajeFalso
             });
           } else if (firstWord === 'bienvenida') {
             if (!restText) {
