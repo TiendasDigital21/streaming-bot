@@ -25,6 +25,11 @@ function defaultGroupConfig(groupJid) {
     active: false,
     paused: false,
     clientLabel: '',
+    // v13 (2026-11-29): nombre real del grupo desde WhatsApp
+    // (groupMetadata.subject). Se muestra en el panel junto al ID para
+    // saber qué grupo es cuál al pausar/desconectar. Vacío hasta que el
+    // bot lo pida a WhatsApp (al unirse, al conectar o al cargar el panel).
+    groupName: '',
     inviteLink: '',
     settings: {
       bienvenida: true,
@@ -98,6 +103,18 @@ export function setGroupAuthorized(groupJid, authorized) {
   const cfg = db[groupJid] || defaultGroupConfig(groupJid);
   cfg.authorized = Boolean(authorized);
   if (!cfg.authorized) cfg.active = false;
+  db[groupJid] = cfg;
+  saveDB(db);
+  return cfg;
+}
+
+// v13 (2026-11-29): guarda el nombre real del grupo (WhatsApp,
+// groupMetadata.subject) en su config. Solo lo escribe el bot al
+// pedirlo a WhatsApp; el panel nunca lo edita. No toca nada más.
+export function setGroupName(groupJid, groupName) {
+  const db = loadDB();
+  const cfg = db[groupJid] || defaultGroupConfig(groupJid);
+  cfg.groupName = String(groupName || '').trim();
   db[groupJid] = cfg;
   saveDB(db);
   return cfg;

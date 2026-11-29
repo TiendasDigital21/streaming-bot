@@ -114,6 +114,16 @@ export function findGroupWithLid(groups, lidJid) {
   return null;
 }
 
+// v13 (2026-11-29): nombre real de un grupo desde WhatsApp. Baileys
+// groupMetadata trae el nombre en `subject`; el enlace de invitación NO
+// lo trae escrito. Puro, sin Baileys: solo limpia el subject (o '' si no
+// viene / no es texto) para guardarlo en la config del grupo y mostrarlo
+// en el panel junto al ID.
+export function groupNameFromMetadata(metadata) {
+  const subject = metadata?.subject;
+  return typeof subject === 'string' ? subject.trim() : '';
+}
+
 export function isBotNotAdminError(err) {
   if (!err) return false;
   const code = err?.output?.statusCode || err?.statusCode || err?.code;

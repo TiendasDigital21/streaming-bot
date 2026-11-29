@@ -116,6 +116,13 @@
     let ownersCache = [];
     let lastFocusedBeforeModal = null;
 
+    // v13 (2026-11-29): el nombre del grupo viene de WhatsApp y lo puede
+    // poner cualquier admin del grupo, así que se escapa antes de
+    // mostrarlo para que no pueda inyectar HTML en el panel.
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
     async function loadGroups() {
       const [gRes, oRes] = await Promise.all([fetch('/api/groups'), fetch('/api/owners')]);
       const gData = await gRes.json();
@@ -139,7 +146,7 @@
             <div class="group-info">
               <strong>${label}</strong><br/>
               <span class="phone">${phone ? 'Teléfono: ' + phone : 'Sin número registrado'}</span><br/>
-              <small>${g.groupJid}</small><br/>
+              <small>${g.groupJid}${g.groupName ? ' — ' + escapeHtml(g.groupName) : ''}</small><br/>
               <span class="badge ${g.authorized ? 'ok' : 'no'}">${g.authorized ? 'Autorizado' : 'Bloqueado'}</span>
               ${g.paused ? '<span class="badge no">Pausado</span>' : ''}
               ${g.authorized && !g.paused ? '<span class="badge ok">Activo</span>' : ''}

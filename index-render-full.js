@@ -22,6 +22,7 @@ const {
   setGroupPaused,
   disconnectGroup,
   listGroups,
+  setGroupName,
   updateGroupInfo,
   updateGroupSetting,
   updateGroupMessage,
@@ -88,6 +89,7 @@ import {
   phoneFromJid,
   phoneFromGroupParticipants,
   findGroupWithLid,
+  groupNameFromMetadata,
   isBotNotAdminError,
   withGroupFooter,
   resolveLidPhone,
@@ -124,7 +126,7 @@ async function resetSignalSession(lid) {
   return resetSignalSessionForLid(lid);
 }
 
-const PHONE_NUMBER = process.env.BOT_PHONE || '5219931813099';
+const PHONE_NUMBER = process.env.BOT_PHONE || '529931813099';
 const USE_PAIRING_CODE = true;
 const PANEL_PORT = Number(process.env.PANEL_PORT || 3000);
 
@@ -349,6 +351,46 @@ export async function joinGroupByInvite(sock, inviteLink) {
   return await sock.groupAcceptInvite(match[1]);
 }
 
+// v13 (2026-11-29): nombre real de un grupo desde WhatsApp. El enlace de
+// invitación NO trae el nombre escrito; el bot lo saca del grupo con
+// groupMetadata (subject). Devuelve el nombre limpio o '' si no se puede
+// obtener (sin socket, error, o timeout de 10 s). Nunca tumba al llamador:
+// cualquier fallo es solo un nombre vacío, no un error.
+async function fetchGroupName(sock, groupJid) {
+  if (!sock || !groupJid) return '';
+  try {
+    const metadata = await Promise.race([
+      sock.groupMetadata(groupJid),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timeout groupMetadata')), 10000))
+    ]);
+    return groupNameFromMetadata(metadata);
+  } catch (_) {
+    return '';
+  }
+}
+
+// v13: rellena el nombre de cada grupo registrado que aún no lo tiene
+// guardado (los ya rentados), pidiéndolo a WhatsApp y guardándolo con
+// setGroupName. Solo rellena los que faltan; nunca cambia un nombre ya
+// guardado. Se corre al conectar (una sola vez por arranque) y no toca
+// nada más: ni comandos, ni menús, ni temporizadores, ni el privado.
+async function backfillGroupNames(sock) {
+  let groups = [];
+  try {
+    groups = await listGroups();
+  } catch (_) {
+    return;
+  }
+  for (const g of groups) {
+    if (g.groupName) continue;
+    const name = await fetchGroupName(sock, g.groupJid);
+    if (!name) continue;
+    try {
+      await setGroupName(g.groupJid, name);
+    } catch (_) {}
+  }
+}
+
 function startAdminPanelServer() {
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -364,8 +406,25 @@ function startAdminPanelServer() {
     }
 
     if (req.method === 'GET' && urlPath === '/api/groups') {
+      const groups = await listGroups();
+      // v13: el panel muestra el nombre del grupo junto a su ID. Si algún
+      // grupo registrado aún no tiene el nombre guardado (los ya rentados),
+      // se lo pide a WhatsApp aquí mismo y lo guarda, para que la lista
+      // ya lo traiga. Mejor esfuerzo: si el bot no está conectado o falla,
+      // el grupo sale sin nombre y se intenta de nuevo la próxima vez.
+      if (activeSocket) {
+        await Promise.all(groups.map(async (g) => {
+          if (g.groupName) return;
+          try {
+            const name = await fetchGroupName(activeSocket, g.groupJid);
+            if (!name) return;
+            await setGroupName(g.groupJid, name);
+            g.groupName = name;
+          } catch (_) {}
+        }));
+      }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(JSON.stringify({ groups: await listGroups() }));
+      return res.end(JSON.stringify({ groups }));
     }
 
     if (req.method === 'POST' && urlPath === '/api/groups/join') {
@@ -380,6 +439,18 @@ function startAdminPanelServer() {
           const { inviteLink, clientLabel, ownerNumber, ownerName, botName } = JSON.parse(body || '{}');
           const groupJid = await joinGroupByInvite(activeSocket, inviteLink);
           const cfg = await authorizeGroupFromPanel(groupJid, { inviteLink, clientLabel });
+          // v13: el grupo nuevo queda con su nombre real desde WhatsApp
+          // (groupMetadata.subject), para que el panel lo muestre junto
+          // al ID desde el primer momento. Mejor esfuerzo: si no se puede
+          // sacar el nombre ahora, el panel lo rellena al cargar o al
+          // conectar (backfill), sin afectar la unión ni la autorización.
+          try {
+            const groupName = await fetchGroupName(activeSocket, groupJid);
+            if (groupName) {
+              await setGroupName(groupJid, groupName);
+              cfg.groupName = groupName;
+            }
+          } catch (_) {}
           // Si el admin registró su número, queda como rentero del asistente
           // privado de este grupo (independiente por rentero).
           let owner = null;
@@ -1005,6 +1076,11 @@ async function startBot() {
       console.log('✅ STREAMING BOT conectado y listo.');
       watchCountdowns(sock);
       watchPrivateFollowups(sock);
+      // v13: rellenar los nombres de los grupos ya rentados que aún no lo
+      // tienen guardado, para que el panel los muestre junto al ID. En
+      // segundo plano: no bloquea nada y si falla no pasa nada (el panel
+      // lo reintenta al cargar).
+      backfillGroupNames(sock).catch((err) => console.error('No se pudieron rellenar los nombres de los grupos:', err?.message || err));
     } else if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       // Fix (v5, 2026-11-27, igual que la Tienda): NO reconectar en 440
