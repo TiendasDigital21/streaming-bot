@@ -70,6 +70,7 @@ import {
   PRIVATE_ADMIN_HELP,
   parseAdminCommand,
   resolveOwnerForClient,
+  resolveSelfToggleCommand,
   decideClientReply,
   canPrivateBotReply,
   buildClientActivatedReply,
@@ -777,6 +778,68 @@ async function handleClientActivation(sock, msg, clientNumber) {
   await sock.sendMessage(chatJid, { text: buildClientActivatedReply() });
 }
 
+// Apagado/encendido desde el PROPIO NÚMERO DEL BOT (v13.6, Rtj
+// 2026-11-29 12:50): Rtj atiende a un cliente en un chat del 9931813099
+// y el bot le contesta al cliente en ese mismo chat. Rtj manda .apagar
+// (o .off) en ese chat y el bot deja de contestarle a ese cliente para
+// que Rtj lo atienda él; con .activar (o .on) vuelve a contestar.
+// Solo se atienden estos comandos de encendido/apagado; cualquier otro
+// mensaje del propio número se sigue ignorando (el bot no debe
+// contestarse a sí mismo ni tomar las palabras de Rtj como si fueran del
+// cliente). Sin número, el objetivo es el cliente del chat donde se
+// manda el comando (NO el asistente completo: ese se apaga con .apagar
+// desde el Business, como siempre). Prender un chat exige el panel, como
+// en .activar <número>; apagarlo no.
+async function handleSelfToggle(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  if (chatJid.endsWith('@g.us')) return;
+  if (!chatJid.endsWith('@s.whatsapp.net') && !chatJid.endsWith('@lid')) return;
+  const body = extractText(msg);
+  if (!body) return;
+  let clientNumber = phoneFromJid(chatJid, msg.key.remoteJidAlt);
+  if (chatJid.endsWith('@lid')) {
+    const pn = await phoneForLid(sock, chatJid);
+    if (pn) clientNumber = pn;
+  }
+  const toggle = resolveSelfToggleCommand(body, clientNumber);
+  if (!toggle) return;
+  // El cliente de este chat lo atiende el rentero que le toca (misma
+  // regla que en handlePrivateMessage: conversación previa, grupo o
+  // rentero por defecto). Si nadie lo atiende, no hay nada que apagar.
+  const allConvs = await listAllConversations();
+  const defaultOwner = await getDefaultOwner();
+  const groupOwner = await findOwnerByGroupMembership(sock, clientNumber);
+  const routed = resolveOwnerForClient({
+    clientNumber,
+    conversations: allConvs,
+    groupMemberships: groupOwner ? [{ ownerNumber: groupOwner.ownerNumber, members: [clientNumber] }] : [],
+    defaultOwner: defaultOwner ? defaultOwner.ownerNumber : null
+  });
+  if (!routed.ownerNumber) return;
+  const owner = await getOwner(routed.ownerNumber);
+  if (!owner) return;
+  const target = toggle.target;
+  if (toggle.action === 'off') {
+    await setChatEnabled(owner.ownerNumber, target, false);
+    await sock.sendMessage(chatJid, {
+      text: target === String(clientNumber).replace(/\D/g, '')
+        ? '⏸️ El bot ya no contestará en este chat hasta que lo prendas con .activar.'
+        : `⏸️ El bot ya no contestará en el chat de ${target} hasta que lo vuelvas a activar con .activar ${target}.`
+    });
+    return;
+  }
+  if (!owner.panelActive) {
+    await sock.sendMessage(chatJid, { text: '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que .activar funcione.' });
+    return;
+  }
+  await setChatEnabled(owner.ownerNumber, target, true);
+  await sock.sendMessage(chatJid, {
+    text: target === String(clientNumber).replace(/\D/g, '')
+      ? '✅ El bot vuelve a contestar en este chat.'
+      : `✅ El bot vuelve a contestar en el chat de ${target}.`
+  });
+}
+
 async function handlePrivateMessage(sock, msg) {
   const chatJid = msg.key.remoteJid;
   // El privado puede llegar como @lid (WhatsApp ya no siempre usa el
@@ -1216,7 +1279,18 @@ async function startBot() {
         }
         continue;
       }
-      if (msg.key.fromMe) continue;
+      // v13.6: el dueño manda .apagar/.activar desde el propio número
+      // del bot (9931813099) en el chat de un cliente para apagar el bot
+      // en ese chat y atenderlo él. Solo esos comandos se atienden; el
+      // resto de los mensajes del propio número se sigue ignorando.
+      if (msg.key.fromMe) {
+        try {
+          await handleSelfToggle(sock, msg);
+        } catch (err) {
+          console.error('Error en apagado desde el propio número:', err?.message || err);
+        }
+        continue;
+      }
       // Un mensaje legible de un LID: su sesión está sana.
       if (String(msg.key.remoteJid || '').endsWith('@lid')) {
         brokenSessionTracker.noteDecrypted(String(msg.key.remoteJid).split('@')[0]);
@@ -1471,10 +1545,15 @@ async function startBot() {
             // para que arriba salga el recuadro verificado "StreaminBot /
             // No mandar mensajes, soy un bot" y debajo el aviso con las
             // menciones ocultas. Solo afecta al .n.
+            // v13.4 (29 nov 2026): el key LLEVA id. Baileys pone el id en
+            // stanzaId y sin él WhatsApp no muestra la cita (la v13.3 se
+            // probó en vivo 29 nov 09:16 y el recuadro NO salió; el .n sí
+            // funcionó: menciones + texto). Solo afecta al .n.
             const mensajeFalso = {
               key: {
                 remoteJid: 'status@broadcast',
                 fromMe: false,
+                id: '3EB0F1A2B3C4D5E6F7A8B',
                 participant: '0@s.whatsapp.net'
               },
               message: {

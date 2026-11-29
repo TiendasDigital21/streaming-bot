@@ -441,6 +441,108 @@ export function detectAskStock(text) {
     /que venden/.test(t) || /que ofrecen/.test(t) || /cuentas disponibles/.test(t);
 }
 
+// ¿El cliente PREGUNTA si hay una plataforma / cuánto cuesta? (Rtj
+// 2026-11-29 11:27): solo entonces se muestran precios. Una mención
+// suelta ("te mando el acceso de Disney", "Disney") NO es preguntar: el
+// bot solo escucha y no suelta precios sin que se los pidan. La palabra
+// clave es "tienes/tiene/hay/cuánto/precio" o una pregunta con "?".
+export function detectAskPlatform(text) {
+  const t = norm(text);
+  if (String(text || '').includes('?')) return true;
+  return /\btienes\b/.test(t) || /\btiene\b/.test(t) || /\btienen\b/.test(t) || /\bhay\b/.test(t) ||
+    /cuanto/.test(t) || /precio/.test(t) || /costo/.test(t) || /cuesta/.test(t) ||
+    /vendes/.test(t) || /manejas/.test(t) || /disponible/.test(t) ||
+    /me pasas/.test(t) || /me das/.test(t) || /quiero saber/.test(t) ||
+    /\bdeme\b/.test(t) || /\bdame\b/.test(t);
+}
+
+// ¿El cliente pregunta por combos? ("tienes combos", "combo de 2
+// plataformas", "un combo de tres"). Antes no había un paso para esto y
+// caía en "No te entendí" (Rtj 2026-11-29 11:27).
+export function detectAskCombo(text) {
+  return /\bcombos?\b/.test(norm(text));
+}
+
+// Tamaño del combo que pide el cliente (2, 3 o 4), o null si no dice.
+// "Dúo" = 2, "Trío" = 3, "Cuarteto" = 4; también "dos", "tres" y
+// "cuatro". El número solo cuenta si la palabra "combo" está en el
+// mensaje.
+export function comboSizeFromText(text) {
+  const t = norm(text);
+  for (const [word, n] of Object.entries(COMBO_SIZE_WORDS)) {
+    if (new RegExp(`\\b${word}\\b`).test(t)) return n;
+  }
+  for (const [word, n] of Object.entries({ dos: 2, tres: 3, cuatro: 4 })) {
+    if (new RegExp(`\\b${word}\\b`).test(t)) return n;
+  }
+  if (/\bcombos?\b/.test(t)) {
+    const m = t.match(/\b([234])\b/);
+    if (m) return Number(m[1]);
+  }
+  return null;
+}
+
+// Combos del catálogo del admin: nombrados ("• Dúo Netflix Disney
+// (Netflix + Disney+): $150") y genéricos por tamaño ("Combo de 2
+// plataformas: $120"). Todo sale de lo que el admin subió; si no hay
+// nada, no se inventa.
+export function parseComboList(combosText) {
+  const named = [];
+  const sizePrice = {};
+  for (const line of String(combosText || '').split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    const gm = t.match(/combo de\s+([234])\s+plataformas?\s*:?\s*\$?\s*(\d+)/i);
+    if (gm) { sizePrice[Number(gm[1])] = Number(gm[2]); continue; }
+    const nm = t.match(/^[•\-*]?\s*(.+?)\s*\((.+?)\)\s*:?\s*\$?\s*(\d+)/);
+    if (nm) {
+      // Los ítems van unidos con " + " (con espacios): partir solo ahí
+      // para no romper nombres con "+" como Disney+ o Paramount+.
+      const items = nm[2].split(' + ').map((s) => s.trim()).filter(Boolean);
+      named.push({ name: nm[1].trim(), items, price: Number(nm[3]) });
+    }
+  }
+  return { named, sizePrice };
+}
+
+// Respuesta con los combos del admin. Si size es 2, 3 o 4, solo los de
+// ese tamaño; si no, todos. Devuelve null si el admin no subió combos.
+export function buildComboListReply(combosText, size = null) {
+  const { named, sizePrice } = parseComboList(combosText);
+  const sizes = [2, 3, 4].filter((n) => sizePrice[n] != null);
+  const list = size ? named.filter((c) => c.items.length === size) : named;
+  if (!list.length && !sizes.length) return null;
+  const lines = [];
+  if (size) {
+    if (list.length) {
+      lines.push(`🎁 *Combos de ${size} plataformas:*`);
+      for (const c of list) lines.push(`• ${c.name} (${c.items.join(' + ')}): *$${c.price}*`);
+    }
+    if (sizePrice[size] != null) lines.push(`El combo de ${size} plataformas te sale en *$${sizePrice[size]}*.`);
+    if (!lines.length) return null;
+    lines.push('¿Te armo uno? Dime cuáles quieres o mándame *"quiero"*.');
+    return lines.join('\n');
+  }
+  lines.push('🎁 *Combos:*');
+  for (const c of list) lines.push(`• ${c.name} (${c.items.join(' + ')}): *$${c.price}*`);
+  for (const n of sizes) lines.push(`• Combo de ${n} plataformas: *$${sizePrice[n]}*`);
+  lines.push('¿De cuántas plataformas lo quieres? Dime 2, 3 o 4.');
+  return lines.join('\n');
+}
+
+// Líneas de precio de unas plataformas desde el catálogo del admin.
+function platformPriceLines(keys, catalog) {
+  const lines = [];
+  for (const key of keys) {
+    const saved = catalog.platforms?.[key];
+    const inStock = findInStock(catalog.stock || '', key);
+    if (saved && String(saved).trim()) lines.push(`• *${platformLabel(key)}:* ${String(saved).trim()}`);
+    else if (inStock) lines.push(`• ${inStock}`);
+    else lines.push(`• *${platformLabel(key)}*`);
+  }
+  return lines;
+}
+
 // ¿Perfil o cuenta completa?
 export function detectKind(text) {
   const t = norm(text);
@@ -928,6 +1030,24 @@ export function parseAdminCommand(body) {
   return null;
 }
 
+// Apagado/encendido del bot DESDE EL PROPIO NÚMERO DEL BOT (v13.6,
+// Rtj 2026-11-29 12:50): Rtj atiende a un cliente en un chat del
+// 9931813099 y el bot le contesta al cliente en ese mismo chat. Para que
+// Rtj lo apague desde ahí, el bot sí atiende .apagar/.activar (.off/.on)
+// cuando vienen del propio número (fromMe), aunque el resto de los
+// mensajes fromMe se ignoran. Sin número, el objetivo es el cliente del
+// chat donde se manda (no el asistente completo); con número, ese cliente.
+// Devuelve { action: 'on'|'off', target } o null si no es un comando de
+// encendido/apagado.
+export function resolveSelfToggleCommand(body, clientNumber) {
+  const parsed = parseAdminCommand(body);
+  if (!parsed || (parsed.cmd !== 'activar' && parsed.cmd !== 'apagar')) return null;
+  const argNumber = String(parsed.arg || '').split(/\s+/)[0].replace(/\D/g, '');
+  const target = argNumber || String(clientNumber || '').replace(/\D/g, '');
+  if (!target) return null;
+  return { action: parsed.cmd === 'activar' ? 'on' : 'off', target };
+}
+
 // Decide qué responderle a un cliente en privado.
 // Entrada: { text, hasImage, conv, catalog, kbEntries, now }
 // conv: conversación guardada o null. catalog: { stock, pago, combos, platforms }.
@@ -996,18 +1116,46 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
     return out;
   }
 
-  // 5) El cliente menciona plataformas.
+  // 4b) El cliente pregunta por combos (con o sin tamaño). Antes caía
+  // en "No te entendí" (Rtj 2026-11-29 11:27): ahora el bot lee cada
+  // sección del catálogo y muestra los combos que sí tiene el admin.
+  if (detectAskCombo(text)) {
+    const size = comboSizeFromText(text);
+    const mentionedCombo = extractPlatforms(text);
+    if (mentionedCombo.length >= 2 && !size) {
+      const offer = buildComboOffer(mentionedCombo, prices);
+      if (offer) {
+        out.replies.push(offer);
+        out.platforms = mentionedCombo;
+        out.nextState = 'browsing';
+        return out;
+      }
+    }
+    const reply = buildComboListReply(`${catalog.combos || ''}\n${catalog.stock || ''}`, size);
+    if (reply) {
+      out.replies.push(reply);
+      out.platforms = mentionedCombo;
+      out.nextState = 'browsing';
+      return out;
+    }
+    out.replies.push('Por el momento no tengo combos cargados, pero dime qué plataformas quieres y te armo una. 😊');
+    out.nextState = 'browsing';
+    return out;
+  }
+
+  // 5) El cliente menciona plataformas. Precios SOLO si PREGUNTA por
+  // ellas (Rtj 2026-11-29 11:27): "tienes Disney", "tiene perfil de
+  // Disney", "cuánto cuesta". Si solo la menciona (p. ej. manda un
+  // acceso), el bot escucha y no suelta precios sin que se los pidan.
   const mentioned = extractPlatforms(text);
   if (mentioned.length) {
     out.platforms = mentioned;
-    const lines = [];
-    for (const key of mentioned) {
-      const saved = catalog.platforms?.[key];
-      const inStock = findInStock(catalog.stock || '', key);
-      if (saved && String(saved).trim()) lines.push(`• *${platformLabel(key)}:* ${String(saved).trim()}`);
-      else if (inStock) lines.push(`• ${inStock}`);
-      else lines.push(`• *${platformLabel(key)}*`);
+    if (!detectAskPlatform(text)) {
+      out.replies.push(`Te escucho. ¿Qué necesitas de ${mentioned.map(platformLabel).join(', ')}?`);
+      out.nextState = 'browsing';
+      return out;
     }
+    const lines = platformPriceLines(mentioned, catalog);
     const kind = detectKind(text);
     if (kind) {
       out.kind = kind;
@@ -1039,7 +1187,9 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
   const kind = detectKind(text);
   if (kind && savedPlatforms.length) {
     out.kind = kind;
-    out.replies.push(`Perfecto, ${savedPlatforms.map(platformLabel).join(', ')} en *${kind}*. ¿Te lo aparto? Mándame *"quiero"* y te paso los datos para transferir.`);
+    const lines = platformPriceLines(savedPlatforms, catalog);
+    lines.push(`\nPerfecto, ${savedPlatforms.map(platformLabel).join(', ')} en *${kind}*. ¿Te lo aparto? Mándame *"quiero"* y te paso los datos para transferir.`);
+    out.replies.push(lines.join('\n'));
     out.nextState = 'browsing';
     return out;
   }
