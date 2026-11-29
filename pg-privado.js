@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS privado_knowledge (
   use_count INT NOT NULL DEFAULT 0,
   created_at BIGINT NOT NULL DEFAULT 0,
   UNIQUE (owner_number, question)
+);
+CREATE TABLE IF NOT EXISTS privado_lid_links (
+  lid TEXT PRIMARY KEY,
+  phone TEXT NOT NULL,
+  owner_number TEXT,
+  updated_at BIGINT NOT NULL DEFAULT 0
 );`;
 
 export const TRANSCRIPT_MAX = 50;
@@ -135,6 +141,48 @@ export async function setOwnerPanelActive(ownerNumber, panelActive) {
   owner.panelActive = Boolean(panelActive);
   await getPool().query('UPDATE privado_owners SET data = $2 WHERE owner_number = $1', [cleanNumber(ownerNumber), owner]);
   return owner;
+}
+
+// ---- Enlaces LID -> número (v12, genérico para cualquier rentero) ----
+// Cuando llega un privado de un LID y el bot resuelve su teléfono (mapa de
+// Baileys o participantes de un grupo), el enlace se GUARDA aquí para que
+// la próxima vez se resuelva directo, sin depender de grupos ni de una
+// lista fija. El número es el registrado en el panel (privado_owners);
+// owner_number se guarda cuando el teléfono es de un rentero registrado.
+// Un LID es de una sola persona, así que la llave es el LID.
+
+export async function getLidLink(lid) {
+  await ensureTables();
+  const clean = String(lid || '').split('@')[0].replace(/\D/g, '');
+  if (!clean) return null;
+  const { rows } = await getPool().query(
+    'SELECT lid, phone, owner_number AS "ownerNumber", updated_at AS "updatedAt" FROM privado_lid_links WHERE lid = $1',
+    [clean]
+  );
+  return rows.length ? rows[0] : null;
+}
+
+export async function saveLidLink(lid, phone, ownerNumber = null) {
+  await ensureTables();
+  const cleanLid = String(lid || '').split('@')[0].replace(/\D/g, '');
+  const cleanPhone = cleanNumber(phone);
+  if (!cleanLid || !cleanPhone) return null;
+  const ownerNum = ownerNumber ? cleanNumber(ownerNumber) : null;
+  const { rows } = await getPool().query(
+    `INSERT INTO privado_lid_links (lid, phone, owner_number, updated_at) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (lid) DO UPDATE SET phone = EXCLUDED.phone, owner_number = EXCLUDED.owner_number, updated_at = EXCLUDED.updated_at
+     RETURNING lid, phone, owner_number AS "ownerNumber", updated_at AS "updatedAt"`,
+    [cleanLid, cleanPhone, ownerNum, Date.now()]
+  );
+  return rows[0];
+}
+
+export async function listLidLinks() {
+  await ensureTables();
+  const { rows } = await getPool().query(
+    'SELECT lid, phone, owner_number AS "ownerNumber", updated_at AS "updatedAt" FROM privado_lid_links ORDER BY updated_at DESC'
+  );
+  return rows;
 }
 
 // ---- Catálogo por rentero ----

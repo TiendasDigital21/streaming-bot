@@ -13,7 +13,7 @@ const DB_PATH = path.resolve('./privado_db.json');
 export const TRANSCRIPT_MAX = 50; // líneas guardadas por conversación
 
 function emptyDB() {
-  return { owners: {}, catalog: {}, conversations: {}, knowledge: {}, nextKnowledgeId: 1 };
+  return { owners: {}, catalog: {}, conversations: {}, knowledge: {}, nextKnowledgeId: 1, lidLinks: {} };
 }
 
 function loadDB() {
@@ -104,6 +104,39 @@ export function setOwnerPanelActive(ownerNumber, panelActive) {
   db.owners[cleanNumber(ownerNumber)] = owner;
   saveDB(db);
   return owner;
+}
+
+// ---- Enlaces LID -> número (v12, genérico para cualquier rentero) ----
+// Misma API que pg-privado.js, pero guardando en ./privado_db.json.
+// Cuando el bot resuelve el teléfono de un LID, el enlace se guarda aquí
+// para que la próxima vez se resuelva directo, sin depender de grupos.
+
+export function getLidLink(lid) {
+  const db = loadDB();
+  const clean = String(lid || '').split('@')[0].replace(/\D/g, '');
+  if (!clean) return null;
+  return db.lidLinks[clean] || null;
+}
+
+export function saveLidLink(lid, phone, ownerNumber = null) {
+  const db = loadDB();
+  const cleanLid = String(lid || '').split('@')[0].replace(/\D/g, '');
+  const cleanPhone = cleanNumber(phone);
+  if (!cleanLid || !cleanPhone) return null;
+  const link = {
+    lid: cleanLid,
+    phone: cleanPhone,
+    ownerNumber: ownerNumber ? cleanNumber(ownerNumber) : null,
+    updatedAt: Date.now()
+  };
+  db.lidLinks[cleanLid] = link;
+  saveDB(db);
+  return link;
+}
+
+export function listLidLinks() {
+  const db = loadDB();
+  return Object.values(db.lidLinks || {}).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
 // ---- Catálogo por rentero (stock, pago, combos, plataformas) ----

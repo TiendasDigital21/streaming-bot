@@ -8,6 +8,9 @@
 // No toca timers.js ni ningún otro archivo original.
 // Conexión por process.env.DATABASE_URL (la que da Render al crear la base).
 import pg from 'pg';
+// Pie de firma de grupo (v12): los avisos de temporizador también son
+// mensajes del bot en el grupo y llevan el pie.
+import { withGroupFooter } from './privado-logica.js';
 
 const { Pool } = pg;
 
@@ -135,12 +138,12 @@ export function watchCountdowns(sock) {
           if (item.action === 'open') {
             await currentSock.groupSettingUpdate(item.groupJid, 'not_announcement');
             await currentSock.sendMessage(item.groupJid, {
-              text: `🔓 Temporizador cumplido (*${item.label}*): el grupo se ha abierto.`
+              text: withGroupFooter(`🔓 Temporizador cumplido (*${item.label}*): el grupo se ha abierto.`)
             });
           } else if (item.action === 'close') {
             await currentSock.groupSettingUpdate(item.groupJid, 'announcement');
             await currentSock.sendMessage(item.groupJid, {
-              text: `🔒 Temporizador cumplido (*${item.label}*): el grupo se ha cerrado.`
+              text: withGroupFooter(`🔒 Temporizador cumplido (*${item.label}*): el grupo se ha cerrado.`)
             });
           }
         } catch (err) {

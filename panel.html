@@ -106,6 +106,9 @@
       <p id="privStatusMsg" aria-live="polite"></p>
       <h3>Asistentes privados registrados</h3>
       <div id="ownersList">Cargando...</div>
+      <h3>LIDs vinculados a números registrados</h3>
+      <p>Cuando un rentero escribe en privado con su LID, el bot lo liga a su número registrado en el panel y lo guarda aquí. La próxima vez lo reconoce directo, sin depender de grupos.</p>
+      <div id="lidLinksList" aria-live="polite">Cargando...</div>
     </div>
   </div>
 
@@ -194,6 +197,31 @@
       const data = await res.json();
       ownersCache = data.owners || [];
       renderOwners();
+      loadLidLinks();
+    }
+
+    // LIDs vinculados (v12): lista de solo lectura con los enlaces LID ->
+    // número que el bot ya aprendió y guardó. Sirve para ver que un rentero
+    // quedó vinculado y que la próxima vez lo reconoce directo.
+    async function loadLidLinks() {
+      const container = document.getElementById('lidLinksList');
+      if (!container) return;
+      try {
+        const res = await fetch('/api/lid-links');
+        const data = await res.json();
+        const links = data.links || [];
+        if (!links.length) {
+          container.innerHTML = '<p>Todavía no hay LIDs vinculados. Cuando un rentero escriba en privado, su LID quedará ligado aquí a su número.</p>';
+          return;
+        }
+        container.innerHTML = '<ul class="owners-ul" role="list">' + links.map(l => {
+          const owner = ownersCache.find(o => o.ownerNumber === l.phone);
+          const name = owner ? (owner.ownerName || owner.ownerNumber) : null;
+          return `<li class="group-item" role="listitem"><span class="phone">LID: ${l.lid}</span><br/>Teléfono: ${l.phone}${name ? ` (${name})` : ''}</li>`;
+        }).join('') + '</ul>';
+      } catch (_) {
+        container.innerHTML = '<p>No se pudieron cargar los LIDs vinculados.</p>';
+      }
     }
 
     function openPrivModal(ownerNumber) {
@@ -201,6 +229,7 @@
       const modal = document.getElementById('privModal');
       if (ownerNumber) document.getElementById('privOwnerNumber').value = ownerNumber;
       modal.hidden = false;
+      loadOwners();
       document.getElementById('privOwnerNumber').focus();
     }
 

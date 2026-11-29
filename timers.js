@@ -1,5 +1,8 @@
 import fs from 'fs';
 import path from 'path';
+// Pie de firma de grupo (v12): los avisos de temporizador también son
+// mensajes del bot en el grupo y llevan el pie.
+import { withGroupFooter } from './privado-logica.js';
 
 const TIMERS_PATH = path.resolve('./timers_db.json');
 let watcherStarted = false;
@@ -71,12 +74,12 @@ export function watchCountdowns(sock) {
           if (item.action === 'open') {
             await currentSock.groupSettingUpdate(item.groupJid, 'not_announcement');
             await currentSock.sendMessage(item.groupJid, {
-              text: `🔓 Temporizador cumplido (*${item.label}*): el grupo se ha abierto.`
+              text: withGroupFooter(`🔓 Temporizador cumplido (*${item.label}*): el grupo se ha abierto.`)
             });
           } else if (item.action === 'close') {
             await currentSock.groupSettingUpdate(item.groupJid, 'announcement');
             await currentSock.sendMessage(item.groupJid, {
-              text: `🔒 Temporizador cumplido (*${item.label}*): el grupo se ha cerrado.`
+              text: withGroupFooter(`🔒 Temporizador cumplido (*${item.label}*): el grupo se ha cerrado.`)
             });
           }
         } catch (err) {

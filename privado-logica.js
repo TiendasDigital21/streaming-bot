@@ -122,6 +122,180 @@ export function isBotNotAdminError(err) {
   return msg.includes('not-authorized') || msg.includes('not authorized') || msg.includes('403') || msg.includes('forbidden');
 }
 
+// ---- v12 (2026-11-28, noche) ----
+
+// Pie de firma en CADA mensaje del bot EN LOS GRUPOS (Rtj 2026-11-28
+// 14:14, texto confirmado 14:16): para que la gente no le escriba a los
+// chats privados de Rtj pensando que él tiene que ver con el grupo.
+// NUNCA en el chat privado: ahí el asistente sí necesita que los clientes
+// le escriban para comprar. Se agrega al enviar, no en los textos de los
+// comandos, para no tocar los menús, las ayudas ni ningún comando.
+export const GROUP_FOOTER = 'Streaming Bot — no me mandes mensajes, soy un bot';
+
+// Agrega el pie a un texto de grupo. Idempotente: si el texto ya lo trae,
+// no lo duplica. Textos vacíos quedan igual.
+export function withGroupFooter(text) {
+  const t = String(text || '');
+  if (!t.trim()) return t;
+  if (t.includes(GROUP_FOOTER)) return t;
+  return `${t}\n\n${GROUP_FOOTER}`;
+}
+
+// Envía con reintentos (v12): si el envío falla (por ejemplo, la
+// bienvenida tras varios despliegues, cuando WhatsApp muestra "Esperando
+// este mensaje"), reintenta hasta `attempts` veces con una pequeña espera.
+// Devuelve true si se envió, false si falló todas las veces; NUNCA lanza,
+// para no tumbar el proceso. `sendFn` es (jid, content) => Promise: así se
+// puede probar con un sock falso y se puede usar el envío de grupo (con
+// pie) o el directo.
+export async function sendWithRetry(sendFn, jid, content, { attempts = 3, delayMs = 1000, sleep = null } = {}) {
+  const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  let lastErr = null;
+  const total = Math.max(1, attempts);
+  for (let i = 1; i <= total; i++) {
+    try {
+      await sendFn(jid, content);
+      return true;
+    } catch (err) {
+      lastErr = err;
+      console.error(`Envío fallido (intento ${i}/${total}) a ${jid}:`, err?.message || err);
+      if (i < total) await wait(delayMs);
+    }
+  }
+  console.error(`Envío no se pudo completar tras ${total} intentos a ${jid}:`, lastErr?.message || lastErr);
+  return false;
+}
+
+// Contador de mensajes que llegan sin descifrar de un mismo LID (v12):
+// Baileys entrega en messages.upsert los mensajes que no pudo descifrar
+// ("Decrypted message with closed session") como sobres sin contenido.
+// Uno solo puede ser un reintento normal; tres seguidos del mismo LID
+// significan sesión rota. Solo entonces se pide el reinicio, y solo una
+// vez por LID hasta que vuelva a llegar un mensaje legible de él.
+export const UNDECRYPTABLE_RESET_THRESHOLD = 3;
+
+export class BrokenSessionTracker {
+  constructor() {
+    this.counts = new Map();
+    this.resetDone = new Set();
+  }
+
+  // Un mensaje sin descifrar de este LID. Devuelve 'reset' cuando toca
+  // reiniciar su sesión, 'already' si ya se reinició en este proceso, o
+  // 'wait' mientras no se llega al umbral.
+  noteUndecryptable(lid) {
+    const key = String(lid || '').split('@')[0].replace(/\D/g, '');
+    if (!key) return 'wait';
+    const n = (this.counts.get(key) || 0) + 1;
+    this.counts.set(key, n);
+    if (n < UNDECRYPTABLE_RESET_THRESHOLD) return 'wait';
+    if (this.resetDone.has(key)) return 'already';
+    this.resetDone.add(key);
+    return 'reset';
+  }
+
+  // Un mensaje legible de este LID: la sesión está sana, el contador
+  // vuelve a cero y se puede volver a reiniciar si se rompe de nuevo.
+  noteDecrypted(lid) {
+    const key = String(lid || '').split('@')[0].replace(/\D/g, '');
+    if (!key) return;
+    this.counts.delete(key);
+    this.resetDone.delete(key);
+  }
+}
+
+// ¿Esta llave de wa_auth es una sesión Signal de este LID? Puro, testeable.
+export function isSignalSessionKeyForLid(key, lid) {
+  const digits = String(lid || '').split('@')[0].replace(/\D/g, '');
+  if (!digits || typeof key !== 'string') return false;
+  return key === `session-${digits}` || key.startsWith(`session-${digits}.`);
+}
+
+// Consulta de borrado (pura, testeable): borra solo las sesiones de ese
+// LID, ni una más.
+export function buildSignalSessionResetQuery(lid) {
+  const digits = String(lid || '').split('@')[0].replace(/\D/g, '');
+  return {
+    text: 'DELETE FROM wa_auth WHERE key = $1 OR key LIKE $2',
+    values: [`session-${digits}`, `session-${digits}.%`]
+  };
+}
+
+// Resolver el teléfono de un LID y GUARDAR el enlace (v12, genérico para
+// CUALQUIER rentero, igual que la Tienda con tienda_identity_map): el
+// número sale del registro del panel, no de una lista fija. Pasos:
+// 0) enlace ya guardado; 1) mapa interno de Baileys; 2) participantes de
+// los grupos de los renteros; 3) grupo donde está el LID + groupMetadata
+// fresco. Cuando se resuelve, se guarda el enlace para la próxima vez.
+// `deps` es { getLidLink, saveLidLink, listOwners }. Devuelve el teléfono
+// (solo dígitos) o null.
+export async function resolveLidPhone(sock, lidJid, deps = {}) {
+  const lid = String(lidJid || '').split('@')[0].replace(/\D/g, '');
+  if (!lid) return null;
+  const { getLidLink, saveLidLink, listOwners } = deps;
+  let owners = [];
+  try { owners = (await listOwners?.()) || []; } catch (_) {}
+  const ownerNumberFor = (phone) => {
+    const found = owners.find((o) => String(o.ownerNumber || '').replace(/\D/g, '') === phone);
+    return found ? found.ownerNumber : null;
+  };
+  const save = async (phone) => {
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (!clean) return null;
+    try { await saveLidLink?.(lid, clean, ownerNumberFor(clean)); } catch (_) {}
+    return clean;
+  };
+  // 0) Enlace ya aprendido y guardado (directo, sin depender de grupos).
+  try {
+    const saved = await getLidLink?.(lid);
+    const phone = saved && typeof saved === 'object' ? saved.phone : saved;
+    const clean = String(phone || '').replace(/\D/g, '');
+    if (clean) {
+      console.log('📱 LID resuelto por enlace guardado:', lid, '->', clean);
+      return clean;
+    }
+  } catch (_) {}
+  // 1) Mapa interno de Baileys.
+  try {
+    const fn = sock.signalRepository?.lidMapping?.getPNForLID;
+    if (typeof fn === 'function') {
+      const pn = await fn.call(sock.signalRepository.lidMapping, lidJid);
+      const phone = pn ? String(pn).split('@')[0].replace(/\D/g, '') : '';
+      if (phone) return save(phone);
+    }
+  } catch (_) {}
+  // 2) Participantes de los grupos de los renteros registrados.
+  try {
+    for (const owner of owners) {
+      if (!owner.groupJid) continue;
+      const meta = await sock.groupMetadata(owner.groupJid);
+      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
+      if (phone) {
+        console.log('📱 LID resuelto por grupo de rentero:', lid, '->', phone);
+        return save(phone);
+      }
+    }
+  } catch (_) {}
+  // 3) Todos los grupos donde está el bot: si un grupo tiene al LID entre
+  // sus participantes, se pide groupMetadata de ESE grupo para sacar el
+  // número fresco (v11).
+  try {
+    const all = await sock.groupFetchAllParticipating?.();
+    const groups = all ? Object.values(all) : [];
+    const groupId = findGroupWithLid(groups, lidJid);
+    if (groupId) {
+      const meta = await sock.groupMetadata(groupId);
+      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
+      if (phone) {
+        console.log('📱 LID resuelto por grupo:', lid, '->', phone);
+        return save(phone);
+      }
+    }
+  } catch (_) {}
+  console.log('📱 LID sin resolver:', lid);
+  return null;
+}
+
 export function norm(str) {
   return String(str || '')
     .toLowerCase()

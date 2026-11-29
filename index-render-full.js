@@ -59,6 +59,9 @@ const {
   addKnowledge,
   deleteKnowledge,
   bumpKnowledgeUse,
+  getLidLink,
+  saveLidLink,
+  listLidLinks,
   watchPrivateFollowups
 } = USE_PG_DB ? await import('./pg-privado.js') : await import('./privado.js');
 import {
@@ -85,9 +88,41 @@ import {
   phoneFromJid,
   phoneFromGroupParticipants,
   findGroupWithLid,
-  isBotNotAdminError
+  isBotNotAdminError,
+  withGroupFooter,
+  resolveLidPhone,
+  BrokenSessionTracker,
+  sendWithRetry
 } from './privado-logica.js';
-import { usePgAuthState } from './pg-auth.js';
+import { usePgAuthState, resetSignalSessionForLid } from './pg-auth.js';
+
+// Pie de firma en grupos (v12, Rtj 2026-11-28 14:14): TODOS los mensajes
+// del bot en grupos llevan el pie "Streaming Bot — no me mandes mensajes,
+// soy un bot". NUNCA en privado: ahí los clientes sí le escriben al bot.
+// Por eso los envíos de grupo pasan por sendGroupMessage y los de privado
+// siguen con sock.sendMessage directo. El helper solo toca textos con
+// contenido; un borrado ({ delete }) pasa tal cual.
+async function sendGroupMessage(sock, groupJid, content) {
+  const out = { ...content };
+  if (typeof out.text === 'string' && out.text.trim()) out.text = withGroupFooter(out.text);
+  return sock.sendMessage(groupJid, out);
+}
+
+// Sesiones Signal rotas (v12): contador de mensajes sin descifrar por LID.
+// Cuando un privado @lid llega sin contenido tres veces seguidas, la sesión
+// con ese remitente está rota y se reinicia solo ella.
+const brokenSessionTracker = new BrokenSessionTracker();
+
+// Reinicio de sesión Signal para un LID (v12). En Render (PostgreSQL)
+// borra SOLO las llaves 'session-<lid>.*' de wa_auth; sin DATABASE_URL
+// (desarrollo local con archivos) no se hace nada.
+async function resetSignalSession(lid) {
+  if (!process.env.DATABASE_URL) {
+    console.log('🔐 Sin DATABASE_URL: reinicio de sesión Signal no disponible en local para', lid);
+    return 0;
+  }
+  return resetSignalSessionForLid(lid);
+}
 
 const PHONE_NUMBER = process.env.BOT_PHONE || '5219931813099';
 const USE_PAIRING_CODE = true;
@@ -428,6 +463,15 @@ function startAdminPanelServer() {
       return res.end(JSON.stringify({ owners: await listOwners() }));
     }
 
+    // Enlaces LID -> número aprendidos (v12): el bot resuelve el LID de un
+    // rentero al número registrado en el panel y guarda el enlace para la
+    // próxima vez. Solo lectura, para ver en el panel qué LIDs ya quedaron
+    // vinculados a qué número.
+    if (req.method === 'GET' && urlPath === '/api/lid-links') {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ links: await listLidLinks() }));
+    }
+
     // Registro del asistente privado: el admin pone su nombre y su número
     // de teléfono (con el que se registró) y el enlace del grupo.
     // panelActive (opcional, del checkbox "Activar ahora desde el panel"):
@@ -520,65 +564,21 @@ function startAdminPanelServer() {
 // El encendido/apagado en el chat es SOLO por comando de texto (.activar,
 // .apagar, .on, .off); no hay botones dentro de WhatsApp.
 
-// Intentar resolver el número de teléfono real de un LID. Primero con el
-// mapa interno de Baileys (si lo tiene aprendido); si no, buscando el LID
-// entre los participantes de los grupos de los renteros (ahí WhatsApp
-// pone juntos el LID y el número). Sin esto el bot no reconoce al dueño
-// cuando escribe en privado, porque remoteJidAlt viene vacío.
-// v9 2026-11-28: el mapa de Baileys no conocía el LID del Business y
-// remoteJidAlt venía vacío, así que .activar desde Business se trataba
-// como cliente ("asistente apagado"). v10: los renteros privados no
-// tienen groupJid en la base, así que se agrega la búsqueda en todos
-// los grupos donde está el bot (groupFetchAllParticipating).
+// Intentar resolver el número de teléfono real de un LID. La cadena vive
+// en resolveLidPhone (privado-logica.js): 0) enlace ya guardado en la base
+// (v12, genérico para cualquier rentero), 1) mapa interno de Baileys,
+// 2) grupos de los renteros, 3) grupo donde está el LID + groupMetadata
+// fresco. Sin esto el bot no reconoce al dueño cuando escribe en privado,
+// porque remoteJidAlt viene vacío. Cuando se resuelve, el enlace queda
+// guardado para la próxima vez.
 const lidPhoneCache = new Map();
 async function phoneForLid(sock, lidJid) {
   const lid = String(lidJid || '').split('@')[0];
   if (!lid) return null;
   if (lidPhoneCache.has(lid)) return lidPhoneCache.get(lid);
-  try {
-    const fn = sock.signalRepository?.lidMapping?.getPNForLID;
-    if (typeof fn === 'function') {
-      const pn = await fn.call(sock.signalRepository.lidMapping, lidJid);
-      if (pn) {
-        const phone = String(pn).split('@')[0].replace(/\D/g, '');
-        if (phone) { lidPhoneCache.set(lid, phone); return phone; }
-      }
-    }
-  } catch {}
-  try {
-    const owners = await listOwners();
-    for (const owner of owners) {
-      if (!owner.groupJid) continue;
-      const meta = await sock.groupMetadata(owner.groupJid);
-      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
-      if (phone) { lidPhoneCache.set(lid, phone); return phone; }
-    }
-  } catch {}
-  // 3) Todos los grupos donde está el bot (v10, 2026-11-28): los renteros
-  // privados no tienen groupJid en la base (viene vacío), así que el paso
-  // 2 no encontraba nada. groupFetchAllParticipating trae los grupos con
-  // sus participantes; ahí WhatsApp pone juntos el LID y el número.
-  // v11 (2026-11-28): groupFetchAllParticipating NO trae el número de los
-  // participantes (solo el LID), así que el paso de v10 no resolvía nada
-  // (logs 09:41: los .activar llegaron pero sin resolución). Ahora, si un
-  // grupo tiene al LID entre sus participantes, se pide groupMetadata de
-  // ESE grupo para sacar el número fresco.
-  try {
-    const all = await sock.groupFetchAllParticipating?.();
-    const groups = all ? Object.values(all) : [];
-    const groupId = findGroupWithLid(groups, lidJid);
-    if (groupId) {
-      const meta = await sock.groupMetadata(groupId);
-      const phone = phoneFromGroupParticipants(meta?.participants || [], lidJid);
-      if (phone) {
-        console.log('📱 LID resuelto por grupo:', lid, '->', phone);
-        lidPhoneCache.set(lid, phone);
-        return phone;
-      }
-    }
-  } catch {}
-  console.log('📱 LID sin resolver:', lid);
-  return null;
+  const phone = await resolveLidPhone(sock, lidJid, { getLidLink, saveLidLink, listOwners });
+  if (phone) lidPhoneCache.set(lid, phone);
+  return phone;
 }
 
 // Busca de qué rentero es un cliente revisando los grupos registrados de
@@ -946,6 +946,22 @@ async function startBot() {
   const { state, saveCreds } = process.env.DATABASE_URL
     ? await usePgAuthState()
     : await useMultiFileAuthState('./auth_info');
+
+  // v12: reinicio de sesión Signal rota por variable de entorno (una sola
+  // vez, en el despliegue): RESET_SIGNAL_LID=58145737052244 borra SOLO las
+  // sesiones de ese LID de wa_auth (nunca 'creds' ni otras sesiones);
+  // Baileys la restablece al siguiente mensaje de ese remitente. Quitar
+  // la variable de Render después del despliegue.
+  if (process.env.DATABASE_URL && process.env.RESET_SIGNAL_LID) {
+    for (const lid of process.env.RESET_SIGNAL_LID.split(',').map((s) => s.trim()).filter(Boolean)) {
+      try {
+        const n = await resetSignalSessionForLid(lid);
+        console.log('🔐 RESET_SIGNAL_LID: sesiones Signal borradas para', lid, ':', n);
+      } catch (err) {
+        console.error('RESET_SIGNAL_LID falló para', lid, err?.message || err);
+      }
+    }
+  }
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -991,28 +1007,44 @@ async function startBot() {
     }
   });
 
+  // Bienvenida/despedida/expulsión (v12): con reintento y manejo de error.
+  // WhatsApp a veces muestra "Esperando este mensaje" tras varios
+  // despliegues seguidos; si el envío falla se reintenta 3 veces con 1 s
+  // entre intentos y, si sigue fallando, solo se registra el error: el
+  // proceso NO se tumba. El envío va por sendGroupMessage (con pie).
   sock.ev.on('group-participants.update', async (event) => {
-    const groupJid = event.id;
-    const cfg = await getGroupConfig(groupJid);
-    if (!cfg.authorized || !cfg.active || cfg.paused || !cfg.settings.bienvenida) return;
-
-    let groupName = 'este grupo';
     try {
-      const metadata = await sock.groupMetadata(groupJid);
-      groupName = metadata.subject || groupName;
-    } catch (_) {}
+      const groupJid = event.id;
+      const cfg = await getGroupConfig(groupJid);
+      if (!cfg.authorized || !cfg.active || cfg.paused || !cfg.settings.bienvenida) return;
 
-    for (const userJid of event.participants) {
-      const userNumber = userJid.split('@')[0];
-      if (event.action === 'add') {
-        const text = formatTemplate(cfg.messages.welcomeMsg, { userNumber, groupName });
-        await sock.sendMessage(groupJid, { text, mentions: [userJid] });
-      } else if (event.action === 'remove') {
-        const wasKicked = event.author && event.author !== userJid;
-        const template = wasKicked ? cfg.messages.kickMsg : cfg.messages.leaveMsg;
-        const text = formatTemplate(template, { userNumber, groupName });
-        await sock.sendMessage(groupJid, { text, mentions: [userJid] });
+      let groupName = 'este grupo';
+      try {
+        const metadata = await sock.groupMetadata(groupJid);
+        groupName = metadata.subject || groupName;
+      } catch (_) {}
+
+      for (const userJid of event.participants) {
+        const userNumber = userJid.split('@')[0];
+        let text = null;
+        if (event.action === 'add') {
+          text = formatTemplate(cfg.messages.welcomeMsg, { userNumber, groupName });
+        } else if (event.action === 'remove') {
+          const wasKicked = event.author && event.author !== userJid;
+          const template = wasKicked ? cfg.messages.kickMsg : cfg.messages.leaveMsg;
+          text = formatTemplate(template, { userNumber, groupName });
+        }
+        if (text == null) continue;
+        const ok = await sendWithRetry(
+          (jid, content) => sendGroupMessage(sock, jid, content),
+          groupJid,
+          { text, mentions: [userJid] },
+          { attempts: 3, delayMs: 1000 }
+        );
+        if (!ok) console.error('Bienvenida no se pudo enviar tras reintentos:', groupJid, userJid);
       }
+    } catch (err) {
+      console.error('Error en bienvenida:', err?.message || err);
     }
   });
 
@@ -1023,7 +1055,30 @@ async function startBot() {
     console.log('📩 Mensaje entrante: tipo', type, '| cantidad', messages.length, '| chat', messages[0]?.key?.remoteJid || 'sin chat', '| alt', messages[0]?.key?.remoteJidAlt || '');
 
     for (const msg of messages) {
-      if (!msg.message || msg.key.fromMe) continue;
+      // v12: un privado @lid sin contenido es casi siempre una sesión Signal
+      // rota ("Decrypted message with closed session"): Baileys entrega el
+      // sobre sin msg.message. Se cuenta; al tercer mensaje seguido sin
+      // descifrar del mismo LID se borra SOLO su sesión para que Baileys la
+      // restablezca al siguiente mensaje. Los grupos no se tocan aquí.
+      if (!msg.message) {
+        if (!msg.key.fromMe && String(msg.key.remoteJid || '').endsWith('@lid')) {
+          const lid = String(msg.key.remoteJid).split('@')[0];
+          if (brokenSessionTracker.noteUndecryptable(lid) === 'reset') {
+            try {
+              const n = await resetSignalSession(lid);
+              console.log('🔐 Sesión Signal reiniciada para LID', lid, '| sesiones borradas:', n);
+            } catch (err) {
+              console.error('No se pudo reiniciar la sesión Signal de', lid, err?.message || err);
+            }
+          }
+        }
+        continue;
+      }
+      if (msg.key.fromMe) continue;
+      // Un mensaje legible de un LID: su sesión está sana.
+      if (String(msg.key.remoteJid || '').endsWith('@lid')) {
+        brokenSessionTracker.noteDecrypted(String(msg.key.remoteJid).split('@')[0]);
+      }
 
       const chatJid = msg.key.remoteJid;
       // Chats privados: los atiende el asistente privado (antes se ignoraban).
@@ -1048,13 +1103,13 @@ async function startBot() {
 
       if (lowerBody === '.activar') {
         if (!cfg.authorized) {
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: '⛔ Este grupo no tiene licencia registrada en el panel. Para activarlo debes contratar el servicio y registrar el enlace de este grupo.'
           });
           continue;
         }
         await setGroupActive(chatJid, true);
-        await sock.sendMessage(chatJid, {
+        await sendGroupMessage(sock, chatJid, {
           text: '✅ *STREAMING BOT* activado en este grupo. Escribe *.menu* para ver los comandos disponibles.'
         });
         continue;
@@ -1071,7 +1126,7 @@ async function startBot() {
         const admin = await isGroupAdmin(sock, chatJid, senderJid);
         if (!admin) {
           await sock.sendMessage(chatJid, { delete: msg.key });
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: `🚫 @${senderJid.split('@')[0]}, los enlaces no están permitidos en este grupo.`,
             mentions: [senderJid]
           });
@@ -1084,7 +1139,7 @@ async function startBot() {
       const restText = withoutDot.slice(firstWord.length).trim();
 
       if (lowerBody === '.menu' || lowerBody === '.menú') {
-        await sock.sendMessage(chatJid, { text: MENU_TEXT });
+        await sendGroupMessage(sock, chatJid, { text: MENU_TEXT });
         continue;
       }
 
@@ -1092,41 +1147,41 @@ async function startBot() {
       // admins, igual que la Tienda 2.1). .ayuda 1 = ayuda de clientes,
       // .ayuda 2 = ayuda de administradores; .ayuda sin número = por rol.
       if (lowerBody === '.1') {
-        await sock.sendMessage(chatJid, { text: CLIENT_MENU_TEXT });
+        await sendGroupMessage(sock, chatJid, { text: CLIENT_MENU_TEXT });
         continue;
       }
 
       if (lowerBody === '.2') {
         const admin = await isGroupAdmin(sock, chatJid, senderJid);
         if (!admin) {
-          await sock.sendMessage(chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .1 para ver los comandos de clientes.' });
+          await sendGroupMessage(sock, chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .1 para ver los comandos de clientes.' });
           continue;
         }
-        await sock.sendMessage(chatJid, { text: ADMIN_MENU_TEXT });
+        await sendGroupMessage(sock, chatJid, { text: ADMIN_MENU_TEXT });
         continue;
       }
 
       if (firstWord === 'ayuda') {
         const admin = await isGroupAdmin(sock, chatJid, senderJid);
         if (restText === '1') {
-          await sock.sendMessage(chatJid, { text: CLIENT_AYUDA_TEXT });
+          await sendGroupMessage(sock, chatJid, { text: CLIENT_AYUDA_TEXT });
           continue;
         }
         if (restText === '2') {
           if (!admin) {
-            await sock.sendMessage(chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .ayuda 1 para ver la ayuda de clientes.' });
+            await sendGroupMessage(sock, chatJid, { text: '⛔ Los comandos de administrador solo los pueden ver los administradores del grupo. Envía .ayuda 1 para ver la ayuda de clientes.' });
             continue;
           }
-          await sock.sendMessage(chatJid, { text: ADMIN_AYUDA_TEXT });
+          await sendGroupMessage(sock, chatJid, { text: ADMIN_AYUDA_TEXT });
           continue;
         }
         // .ayuda sin número: por rol (el admin ve la de admins, el cliente la de clientes).
-        await sock.sendMessage(chatJid, { text: admin ? ADMIN_AYUDA_TEXT : CLIENT_AYUDA_TEXT });
+        await sendGroupMessage(sock, chatJid, { text: admin ? ADMIN_AYUDA_TEXT : CLIENT_AYUDA_TEXT });
         continue;
       }
 
       if (lowerBody === '.bot') {
-        await sock.sendMessage(chatJid, {
+        await sendGroupMessage(sock, chatJid, {
           text: '⚡ *STREAMING BOT* activo y operando de forma independiente en este grupo.'
         });
         continue;
@@ -1135,14 +1190,14 @@ async function startBot() {
       if (lowerBody === '.entrar sorteo') {
         const res = await joinGroupSorteo(chatJid, senderJid);
         if (!res.ok && res.reason === 'inactive') {
-          await sock.sendMessage(chatJid, { text: '❌ No hay ningún sorteo activo en este grupo.' });
+          await sendGroupMessage(sock, chatJid, { text: '❌ No hay ningún sorteo activo en este grupo.' });
         } else if (!res.ok && res.reason === 'duplicate') {
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: `⚠️ @${senderJid.split('@')[0]}, ya estás participando en el sorteo.`,
             mentions: [senderJid]
           });
         } else {
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: `🎉 @${senderJid.split('@')[0]} entró al sorteo (Participantes: ${res.total}).`,
             mentions: [senderJid]
           });
@@ -1160,15 +1215,15 @@ async function startBot() {
 
         if (argText) {
           if (!(await isGroupAdmin(sock, chatJid, senderJid))) {
-            await sock.sendMessage(chatJid, { text: '⛔ Solo los administradores pueden personalizar esta información.' });
+            await sendGroupMessage(sock, chatJid, { text: '⛔ Solo los administradores pueden personalizar esta información.' });
             continue;
           }
           await updateGroupInfo(chatJid, storeKey, argText);
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: `✅ Personalizado *${matchedInfoKey}* para este grupo.`
           });
         } else {
-          await sock.sendMessage(chatJid, {
+          await sendGroupMessage(sock, chatJid, {
             text: `⚡ *${matchedInfoKey.toUpperCase()}*\n\n${cfg.info[storeKey]}`
           });
         }
@@ -1190,7 +1245,7 @@ async function startBot() {
         ].includes(firstWord)
       ) {
         if (!(await isGroupAdmin(sock, chatJid, senderJid))) {
-          await sock.sendMessage(chatJid, { text: '⛔ Este comando es exclusivo para administradores del grupo.' });
+          await sendGroupMessage(sock, chatJid, { text: '⛔ Este comando es exclusivo para administradores del grupo.' });
           continue;
         }
 
@@ -1201,38 +1256,38 @@ async function startBot() {
           if (firstWord === 'abrir') {
             if (!restText) {
               await sock.groupSettingUpdate(chatJid, 'not_announcement');
-              await sock.sendMessage(chatJid, { text: '🔓 El grupo se abrió ahora mismo.' });
+              await sendGroupMessage(sock, chatJid, { text: '🔓 El grupo se abrió ahora mismo.' });
             } else {
               const matchEn = restText.match(/^en\s+(.+)$/i);
               const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
               if (!ms) {
-                await sock.sendMessage(chatJid, {
+                await sendGroupMessage(sock, chatJid, {
                   text: '⚠️ Usa *.abrir* para abrir ya, o *.abrir en 10h* / *.abrir en 5m* para iniciar el temporizador.'
                 });
                 continue;
               }
               const label = matchEn[1].trim();
               const targetTime = await scheduleCountdown(chatJid, 'open', ms, label);
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: `⏳ Temporizador iniciado: el grupo se abrirá en *${label}* (a las *${formatHourClock(targetTime)}*).`
               });
             }
           } else if (firstWord === 'cerrar') {
             if (!restText) {
               await sock.groupSettingUpdate(chatJid, 'announcement');
-              await sock.sendMessage(chatJid, { text: '🔒 El grupo se cerró ahora mismo.' });
+              await sendGroupMessage(sock, chatJid, { text: '🔒 El grupo se cerró ahora mismo.' });
             } else {
               const matchEn = restText.match(/^en\s+(.+)$/i);
               const ms = matchEn ? parseElapsedMs(matchEn[1]) : null;
               if (!ms) {
-                await sock.sendMessage(chatJid, {
+                await sendGroupMessage(sock, chatJid, {
                   text: '⚠️ Usa *.cerrar* para cerrar ya, o *.cerrar en 1h* / *.cerrar en 1m* para iniciar el temporizador.'
                 });
                 continue;
               }
               const label = matchEn[1].trim();
               const targetTime = await scheduleCountdown(chatJid, 'close', ms, label);
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: `⏳ Temporizador iniciado: el grupo se cerrará en *${label}* (a las *${formatHourClock(targetTime)}*).`
               });
             }
@@ -1240,16 +1295,16 @@ async function startBot() {
             const modeArg = restText.toLowerCase();
             if (modeArg === 'on' || modeArg === 'off') {
               await updateGroupSetting(chatJid, 'kickEnabled', modeArg === 'on');
-              await sock.sendMessage(chatJid, { text: `⚙️ Comando *.kick* ahora está *${modeArg.toUpperCase()}*.` });
+              await sendGroupMessage(sock, chatJid, { text: `⚙️ Comando *.kick* ahora está *${modeArg.toUpperCase()}*.` });
               continue;
             }
             if (!cfg.settings.kickEnabled) {
-              await sock.sendMessage(chatJid, { text: '⚠️ El comando *.kick* está desactivado en este grupo.' });
+              await sendGroupMessage(sock, chatJid, { text: '⚠️ El comando *.kick* está desactivado en este grupo.' });
               continue;
             }
             const target = extractTargetUser(msg);
             if (!target) {
-              await sock.sendMessage(chatJid, { text: '⚠️ Menciona o responde al mensaje del usuario que deseas eliminar.' });
+              await sendGroupMessage(sock, chatJid, { text: '⚠️ Menciona o responde al mensaje del usuario que deseas eliminar.' });
               continue;
             }
             await sock.groupParticipantsUpdate(chatJid, [target], 'remove');
@@ -1257,26 +1312,26 @@ async function startBot() {
             const modeArg = restText.toLowerCase();
             if (modeArg === 'on' || modeArg === 'off') {
               await updateGroupSetting(chatJid, 'nEnabled', modeArg === 'on');
-              await sock.sendMessage(chatJid, { text: `⚙️ Comando *.n* ahora está *${modeArg.toUpperCase()}*.` });
+              await sendGroupMessage(sock, chatJid, { text: `⚙️ Comando *.n* ahora está *${modeArg.toUpperCase()}*.` });
               continue;
             }
             if (!cfg.settings.nEnabled) {
-              await sock.sendMessage(chatJid, { text: '⚠️ El comando *.n* está desactivado en este grupo.' });
+              await sendGroupMessage(sock, chatJid, { text: '⚠️ El comando *.n* está desactivado en este grupo.' });
               continue;
             }
             if (!restText) {
-              await sock.sendMessage(chatJid, { text: '⚠️ Escribe el mensaje a notificar. Ejemplo: *.n Ofertas disponibles*' });
+              await sendGroupMessage(sock, chatJid, { text: '⚠️ Escribe el mensaje a notificar. Ejemplo: *.n Ofertas disponibles*' });
               continue;
             }
             const metadata = await sock.groupMetadata(chatJid);
             const mentions = metadata.participants.map((p) => p.id);
-            await sock.sendMessage(chatJid, {
+            await sendGroupMessage(sock, chatJid, {
               text: `📢 *AVISO GENERAL*\n\n${restText}`,
               mentions
             });
           } else if (firstWord === 'bienvenida') {
             if (!restText) {
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: '⚠️ Usa *.bienvenida on/off* o *.bienvenida [texto]*.\nEjemplo: *.bienvenida Bienvenido a {grupo}, @{usuario}!*'
               });
               continue;
@@ -1284,58 +1339,58 @@ async function startBot() {
             const lowerArg = restText.toLowerCase();
             if (lowerArg === 'on' || lowerArg === 'off') {
               await updateGroupSetting(chatJid, 'bienvenida', lowerArg === 'on');
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: `⚡ Bienvenida/despedida/expulsión: *${lowerArg.toUpperCase()}*.`
               });
             } else {
               await updateGroupMessage(chatJid, 'welcomeMsg', restText);
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: `✅ Mensaje de bienvenida personalizado para este grupo:\n\n${restText}`
               });
             }
           } else if (firstWord === 'expulsado') {
             if (!restText) {
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: '⚠️ Escribe el mensaje cuando expulsan a alguien. Ejemplo: *.expulsado @{usuario} fue eliminado de {grupo}.*'
               });
               continue;
             }
             await updateGroupMessage(chatJid, 'kickMsg', restText);
-            await sock.sendMessage(chatJid, {
+            await sendGroupMessage(sock, chatJid, {
               text: `✅ Mensaje de expulsión personalizado para este grupo:\n\n${restText}`
             });
           } else if (firstWord === 'despedida') {
             if (!restText) {
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: '⚠️ Escribe el mensaje cuando alguien sale por su cuenta. Ejemplo: *.despedida @{usuario} salió de {grupo}, que tenga mejor suerte.*'
               });
               continue;
             }
             await updateGroupMessage(chatJid, 'leaveMsg', restText);
-            await sock.sendMessage(chatJid, {
+            await sendGroupMessage(sock, chatJid, {
               text: `✅ Mensaje de despedida personalizado para este grupo:\n\n${restText}`
             });
           } else if (firstWord === 'antilink') {
             const stateArg = restText.toLowerCase();
             if (stateArg !== 'on' && stateArg !== 'off') {
-              await sock.sendMessage(chatJid, { text: '⚠️ Usa *.antilink on* o *.antilink off*.' });
+              await sendGroupMessage(sock, chatJid, { text: '⚠️ Usa *.antilink on* o *.antilink off*.' });
               continue;
             }
             await updateGroupSetting(chatJid, 'antilink', stateArg === 'on');
-            await sock.sendMessage(chatJid, {
+            await sendGroupMessage(sock, chatJid, {
               text: `🛡️ Antilink en este grupo: *${stateArg.toUpperCase()}*.`
             });
           } else if (firstWord === 'sorteo') {
             await startGroupSorteo(chatJid, restText);
-            await sock.sendMessage(chatJid, {
+            await sendGroupMessage(sock, chatJid, {
               text: `🎁 *¡SORTEO ABIERTO!*\n${restText || 'Participa ahora'}\n\nEscribe *.entrar sorteo* para anotarte.`
             });
           } else if (firstWord === 'ganador' && restText.toLowerCase().startsWith('sorteo')) {
             const result = await pickGroupWinner(chatJid);
             if (!result) {
-              await sock.sendMessage(chatJid, { text: '❌ No hay participantes registrados en el sorteo.' });
+              await sendGroupMessage(sock, chatJid, { text: '❌ No hay participantes registrados en el sorteo.' });
             } else {
-              await sock.sendMessage(chatJid, {
+              await sendGroupMessage(sock, chatJid, {
                 text: `🏆 *¡GANADOR DEL SORTEO!*\n\n🎉 @${result.winner.split('@')[0]}\n📋 Sorteo: ${result.description}\n👥 Total de participantes: ${result.total}`,
                 mentions: [result.winner]
               });
@@ -1347,7 +1402,7 @@ async function startBot() {
             ? '⚠️ Para usar este comando primero tienes que agregarme como administrador del grupo. Solo así puedo usar funciones como .cerrar o .abrir.'
             : '⚠️ No pude ejecutar ese comando, inténtalo de nuevo en un momento.';
           try {
-            await sock.sendMessage(chatJid, { text });
+            await sendGroupMessage(sock, chatJid, { text });
           } catch (_) {}
         }
       }

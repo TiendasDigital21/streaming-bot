@@ -63,6 +63,32 @@ async function removeData(key) {
   await getPool().query('DELETE FROM wa_auth WHERE key = $1', [fixKeyName(key)]);
 }
 
+// ---- v12 (2026-11-28): reinicio SEGURO de una sesión Signal rota ----
+// Baileys guarda cada sesión Signal como una llave 'session-<lid>.<dispositivo>'
+// en wa_auth (la dirección es <usuario>.<dispositivo>, por ejemplo
+// '58145737052244.0' para el Business). Cuando la sesión se rompe, los
+// mensajes de ese remitente llegan como "Decrypted message with closed
+// session" y el bot nunca los lee. Borrar SOLO esas llaves hace que
+// Baileys restablezca la sesión al siguiente mensaje del remitente.
+// NUNCA se tocan 'creds' (la identidad del bot), las pre-keys ni las
+// sesiones de otros remitentes. Las funciones puras (qué llave es de qué
+// LID y la consulta de borrado) viven en privado-logica.js para poder
+// probarlas sin base de datos; aquí se re-exportan.
+import { isSignalSessionKeyForLid, buildSignalSessionResetQuery } from './privado-logica.js';
+export { isSignalSessionKeyForLid, buildSignalSessionResetQuery };
+
+// Borra de wa_auth SOLO las sesiones Signal del LID indicado. Devuelve
+// cuántas llaves se borraron (0 si no había ninguna). No toca 'creds' ni
+// otras sesiones: la sesión del bot y la de los demás remitentes quedan intactas.
+export async function resetSignalSessionForLid(lid) {
+  const digits = String(lid || '').split('@')[0].replace(/\D/g, '');
+  if (!digits) return 0;
+  await ensureTable();
+  const { text, values } = buildSignalSessionResetQuery(digits);
+  const { rowCount } = await getPool().query(text, values);
+  return rowCount || 0;
+}
+
 // Misma interfaz que useMultiFileAuthState de Baileys:
 // devuelve { state: { creds, keys }, saveCreds }.
 export async function usePgAuthState() {
