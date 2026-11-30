@@ -104,6 +104,26 @@ export function numberCandidates(n) {
   return [...new Set(out)];
 }
 
+// ¿Este chat es el auto-chat del bot (el bot hablando consigo mismo)?
+// Puro y testeable. chatJid es el remoteJid del mensaje; botUser es
+// sock.user ({ id, lid, jid }); botPhone es el número del bot (BOT_PHONE).
+// Comparar con la identidad del propio socket es más fiable que resolver
+// el LID a número: el mapa LID puede no traer el LID propio y entonces
+// el auto-chat se confunde con un chat de cliente y los comandos de admin
+// (.url, .stock...) se pierden en silencio (Rtj 2026-11-30). Como
+// respaldo, compara también los dígitos con numberCandidates.
+export function isSelfChatJid(chatJid, botUser = null, botPhone = '') {
+  const chat = String(chatJid || '').split('@')[0].replace(/\D/g, '');
+  if (!chat) return false;
+  const meIds = [botUser?.id, botUser?.lid, botUser?.jid]
+    .filter(Boolean)
+    .map((j) => String(j).split('@')[0].replace(/\D/g, ''));
+  if (meIds.includes(chat)) return true;
+  const botDigits = String(botPhone || '').replace(/\D/g, '');
+  if (!botDigits) return false;
+  return numberCandidates(chat).includes(botDigits) || numberCandidates(botDigits).includes(chat);
+}
+
 // Mensaje citado (responder a un mensaje) en Baileys (v13.7): el admin
 // cita un mensaje y manda .guardar, como el .recargar de la Tienda
 // (que cita el mensaje del cliente). Devuelve { text, participantJid }
@@ -490,28 +510,72 @@ export function comboPlatformsLabel() {
   return 'Disney, Netflix, Prime Video, Crunchyroll, ViX Premium, YouTube Premium, Apple TV, Claro Video y Universal+';
 }
 
+// ¿Un ítem de un combo nombrado es una plataforma? Compara normalizado
+// contra la etiqueta y los alias (Disney+ / disney, Max / hbo, ViX
+// Premium / vix...). Acepta el nombre con palabras extra ("Disney+
+// Perfil") porque el ítem puede traer el tipo de cuenta.
+export function comboItemMatchesPlatform(item, platformKey) {
+  const p = PLATFORMS.find((x) => x.key === platformKey);
+  if (!p) return false;
+  const t = norm(item);
+  if (!t) return false;
+  const names = [p.label, ...(p.aliases || [])].map((n) => norm(n)).filter(Boolean);
+  return names.some((n) => t === n || t.includes(n) || n.includes(t));
+}
+
+// ¿Este combo nombrado trae alguna de las plataformas mencionadas?
+// Es la verificación que pedía Rtj (2026-11-30): antes de recomendar un
+// combo, el bot revisa si la plataforma preguntada está en él.
+export function comboContainsPlatform(combo, platformKeys) {
+  const items = combo?.items || [];
+  if (!items.length) return false;
+  return (platformKeys || []).some((k) => items.some((it) => comboItemMatchesPlatform(it, k)));
+}
+
 // Recomendación de combo cuando el cliente mencionó 1 plataforma.
 // Solo menciona los tamaños que el admin sí subió; si no subió combos,
 // devuelve null y el bot no recomienda nada (no inventa precios).
+// REGLA (Rtj 2026-11-30): solo se recomiendan los combos que SÍ traen la
+// plataforma preguntada. Los combos nombrados que no la traen NO se
+// listan (antes se listaban todos y el cliente veía dúos sin Disney
+// cuando preguntaba por Disney). La oferta genérica ("ármalo tú") solo
+// cubre los tamaños que tienen un combo con esa plataforma; si el admin
+// no subió combos nombrados, todos los tamaños son "ármalo tú" y el
+// cliente elige las plataformas, incluida la que preguntó. El dúo queda
+// al final como opción más barata cuando ningún combo con la plataforma
+// es dúo.
 export function buildComboRecommendation(mentionedKeys, prices, namedCombos = []) {
   const sizes = [2, 3, 4].filter((n) => prices[n] != null);
   if (!sizes.length) return null;
   const labels = mentionedKeys.map(platformLabel).join(', ');
   const inCombo = mentionedKeys.filter((k) => COMBO_PLATFORMS.includes(k));
   const base = inCombo.length ? inCombo.map(platformLabel).join(', ') : labels;
-  const offers = sizes.map((n) => `el combo de *${n} plataformas* te sale en *$${prices[n]}*`).join(' y ');
-  let out = `💡 *Te conviene el combo:* ${offers}.\n` +
-    `El combo incluye ${base} y las demás a elegir entre ${comboPlatformsLabel()}.\n` +
-    `¿Te armo un combo o prefieres solo ${labels}?`;
-  // v13.7: nombrar los combos que sí tiene el admin, con sus plataformas
-  // y precios (Rtj 2026-11-29: el bot decía "de 2, 3 o 4 plataformas"
-  // pero no decía CUÁLES plataformas trae cada combo).
   const named = (namedCombos || []).filter((c) => c && c.items?.length && c.price != null);
-  if (named.length) {
-    const lines = named.map((c) => `• ${c.name} (${c.items.join(' + ')}): *$${c.price}*`);
-    out += `\n\n🎁 *Estos son los combos que tengo:*\n${lines.join('\n')}`;
+  // Solo los combos nombrados que traen la plataforma preguntada.
+  const matching = named.filter((c) => comboContainsPlatform(c, mentionedKeys));
+  // Tamaños de la oferta genérica: si hay combos nombrados, solo los
+  // tamaños que tienen un combo con la plataforma; si no hay nombrados,
+  // todos los tamaños subidos (el cliente arma el combo y elige).
+  const matchingSizes = [...new Set(matching.map((c) => c.items.length))].filter((n) => prices[n] != null);
+  const offerSizes = matching.length ? matchingSizes : sizes;
+  const blocks = [];
+  if (offerSizes.length) {
+    const offers = offerSizes.map((n) => `el combo de *${n} plataformas* te sale en *$${prices[n]}*`).join(' y ');
+    blocks.push(`💡 *Te conviene el combo:* ${offers}.\n` +
+      `El combo incluye ${base} y las demás a elegir entre ${comboPlatformsLabel()}.\n` +
+      `¿Te armo un combo o prefieres solo ${labels}?`);
   }
-  return out;
+  if (matching.length) {
+    const lines = matching.map((c) => `• ${c.name} (${c.items.join(' + ')}): *$${c.price}*`);
+    blocks.push(`🎁 *Estos son los combos que tengo con ${labels}:*\n${lines.join('\n')}\nPuedes elegir uno de los ya armados o armar el tuyo.`);
+    // Dúo como opción más barata al final, solo si ningún combo con la
+    // plataforma es dúo (si ya hay un dúo con ella, ya está arriba).
+    if (prices[2] != null && !matchingSizes.includes(2)) {
+      blocks.push(`Como opción más barata, el combo de *2 plataformas* te sale en *$${prices[2]}*: tú eliges las 2 plataformas.`);
+    }
+  }
+  if (!blocks.length) return null;
+  return blocks.join('\n\n');
 }
 
 // Oferta de combo cuando el cliente ya dijo 2, 3 o 4 plataformas.
@@ -643,10 +707,16 @@ export function parseComboList(combosText) {
 
 // Respuesta con los combos del admin. Si size es 2, 3 o 4, solo los de
 // ese tamaño; si no, todos. Devuelve null si el admin no subió combos.
-export function buildComboListReply(combosText, size = null) {
+// platformKeys (opcional): si el cliente preguntó por unas plataformas,
+// solo los combos nombrados que las traen (misma regla que
+// buildComboRecommendation: nunca se recomienda un combo armado que no
+// traiga la plataforma). Las líneas genéricas por tamaño son "ármalo tú"
+// (el cliente elige las plataformas) y se quedan.
+export function buildComboListReply(combosText, size = null, platformKeys = null) {
   const { named, sizePrice } = parseComboList(combosText);
   const sizes = [2, 3, 4].filter((n) => sizePrice[n] != null);
-  const list = size ? named.filter((c) => c.items.length === size) : named;
+  const list0 = size ? named.filter((c) => c.items.length === size) : named;
+  const list = platformKeys?.length ? list0.filter((c) => comboContainsPlatform(c, platformKeys)) : list0;
   if (!list.length && !sizes.length) return null;
   const lines = [];
   if (size) {
@@ -1340,7 +1410,7 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
         return out;
       }
     }
-    const reply = buildComboListReply(`${catalog.combos || ''}\n${catalog.stock || ''}`, size);
+    const reply = buildComboListReply(`${catalog.combos || ''}\n${catalog.stock || ''}`, size, mentionedCombo);
     if (reply) {
       out.replies.push(reply);
       out.platforms = mentionedCombo;

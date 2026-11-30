@@ -72,6 +72,7 @@ import {
   parseAdminCommand,
   resolveOwnerForClient,
   resolveSelfToggleCommand,
+  isSelfChatJid,
   getQuotedMessage,
   numberCandidates,
   extractQAPairFromQuote,
@@ -926,9 +927,7 @@ async function handleSelfMessage(sock, msg) {
   if (chatJid.endsWith('@g.us')) return;
   if (!chatJid.endsWith('@s.whatsapp.net') && !chatJid.endsWith('@lid')) return;
   const body = extractText(msg);
-  if (!body || !body.trim().startsWith('.')) return;
-  const parsed = parseAdminCommand(body);
-  if (!parsed) return;
+  if (!body) return;
   const botDigits = String(PHONE_NUMBER).replace(/\D/g, '');
   let clientNumber = phoneFromJid(chatJid, msg.key.remoteJidAlt);
   if (chatJid.endsWith('@lid')) {
@@ -936,14 +935,44 @@ async function handleSelfMessage(sock, msg) {
     if (pn) clientNumber = pn;
   }
   const clientDigits = String(clientNumber).replace(/\D/g, '');
-  const isSelfChat = numberCandidates(clientDigits).includes(botDigits) ||
+  // Auto-chat: el remoteJid es la propia identidad del bot. Se compara
+  // con sock.user (id/lid/jid) porque resolver el LID a número es frágil:
+  // si el mapa LID no trae el LID propio, el auto-chat se confunde con un
+  // chat de cliente y .url, .stock, etc. se pierden en silencio
+  // (Rtj 2026-11-30). El respaldo por dígitos se mantiene.
+  const isSelfChat = isSelfChatJid(chatJid, sock.user, PHONE_NUMBER) ||
+    numberCandidates(clientDigits).includes(botDigits) ||
     numberCandidates(botDigits).includes(clientDigits);
   if (isSelfChat) {
-    const def = await getDefaultOwner();
-    if (!def) return;
-    await handlePrivateAdminCommand(sock, msg, def.ownerNumber, parsed);
+    // En el auto-chat el bot NUNCA se queda callado: quien escribe es
+    // Rtj, el admin, probando o configurando el bot. Los comandos van al
+    // dueño por defecto; las preguntas en texto plano se contestan como
+    // a un cliente (para que Rtj vea lo mismo que vería un cliente).
+    if (body.trim().startsWith('.')) {
+      const parsed = parseAdminCommand(body);
+      if (!parsed) return;
+      // El dueño para los comandos: el dueño por defecto, o el primer
+      // rentero si el asistente está apagado. getDefaultOwner exige
+      // activo+panel, y .activar sirve justo para prenderlo: si se exige
+      // que ya esté prendido, .activar nunca llega y queda en silencio
+      // (el bot no contestaba .activar ni .url en el auto-chat).
+      const def = await getDefaultOwner();
+      const owner = def || (await listOwners())[0];
+      if (!owner) {
+        await sock.sendMessage(chatJid, { text: '⚠️ No hay ningún rentero registrado todavía. Regístralo en el panel para que el asistente privado funcione.' });
+        return;
+      }
+      await handlePrivateAdminCommand(sock, msg, owner.ownerNumber, parsed);
+      return;
+    }
+    await handleSelfChatTest(sock, msg, clientNumber);
     return;
   }
+  // Chat de un cliente: solo .apagar/.activar y .guardar; el resto de lo
+  // que Rtj escribe ahí son sus palabras al cliente y el bot no contesta.
+  if (!body.trim().startsWith('.')) return;
+  const parsed = parseAdminCommand(body);
+  if (!parsed) return;
   if (parsed.cmd === 'activar' || parsed.cmd === 'apagar') {
     await handleSelfToggle(sock, msg);
     return;
@@ -952,6 +981,62 @@ async function handleSelfMessage(sock, msg) {
     await handleSelfGuardar(sock, msg, clientNumber);
     return;
   }
+}
+
+// Pregunta en texto plano en el auto-chat (v14.1, Rtj 2026-11-30): Rtj
+// prueba el bot como si fuera un cliente ("¿cuánto cuesta Netflix?").
+// Antes el bot ignoraba estos mensajes (solo atendía comandos con '.')
+// y Rtj no recibía respuesta. Ahora se contesta como a un cliente, con
+// los mismos precios y combos, usando el catálogo del dueño por defecto.
+// Si el asistente está apagado o sin panel, se le dice a Rtj por qué (no
+// se queda callado): en el auto-chat quien escribe es el admin.
+// Un comprobante de prueba no avisa al admin (es el propio Rtj probando).
+async function handleSelfChatTest(sock, msg, clientNumber) {
+  const chatJid = msg.key.remoteJid;
+  const body = extractText(msg);
+  if (!body) return;
+  const def = await getDefaultOwner();
+  const ownerRec = def || (await listOwners())[0];
+  if (!ownerRec) {
+    await sock.sendMessage(chatJid, { text: '⚠️ No hay ningún rentero registrado todavía. Regístralo en el panel para que el asistente privado funcione.' });
+    return;
+  }
+  const owner = await getOwner(ownerRec.ownerNumber);
+  const conv = (await getConversation(owner.ownerNumber, clientNumber)) || defaultConversation(owner.ownerNumber, clientNumber, msg.pushName || '');
+  const gate = canPrivateBotReply({ owner, conv });
+  if (!gate.ok) {
+    const why = gate.reason === 'panel'
+      ? '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que responda.'
+      : gate.reason === 'off'
+        ? '⏸️ Tu asistente privado está apagado. Mándame *.activar* para prenderlo.'
+        : gate.reason === 'paused'
+          ? '⏸️ Tu asistente está en pausa. Quítale la pausa en el panel para que responda.'
+          : '⏸️ El bot está apagado en este chat. Mándame *.activar* para prenderlo.';
+    await sock.sendMessage(chatJid, { text: why });
+    return;
+  }
+  let catalog = await getCatalog(owner.ownerNumber);
+  const kbEntries = await listKnowledge(owner.ownerNumber);
+  await appendTranscript(owner.ownerNumber, clientNumber, 'client', body);
+  // Precios en tiempo real (v14): igual que a un cliente.
+  if (!detectAccess(body) && catalog.catalogUrl && (detectAskStock(body) || detectAskPlatform(body) || detectAskCombo(body))) {
+    const fresh = await refreshCatalogFromUrl(fetch, catalog.catalogUrl, catalog);
+    if (fresh) catalog = fresh;
+  }
+  const result = decideClientReply({ text: body, hasImage: false, conv, catalog, kbEntries, now: Date.now() });
+  for (const reply of result.replies) {
+    await sock.sendMessage(chatJid, { text: reply });
+    await appendTranscript(owner.ownerNumber, clientNumber, 'bot', reply);
+  }
+  if (result.kbUsed && result.kbId != null) await bumpKnowledgeUse(owner.ownerNumber, result.kbId);
+  await saveConversation(owner.ownerNumber, {
+    ...conv,
+    state: result.nextState,
+    platforms: result.platforms,
+    kind: result.kind,
+    comboOffered: result.comboOffered,
+    clientName: conv.clientName || msg.pushName || ''
+  });
 }
 
 async function handlePrivateMessage(sock, msg) {
