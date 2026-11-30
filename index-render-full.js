@@ -76,6 +76,7 @@ import {
   getQuotedMessage,
   numberCandidates,
   extractQAPairFromQuote,
+  buildSelfChatKnowledgeEntries,
   decideClientReply,
   detectAccess,
   detectAskStock,
@@ -907,6 +908,35 @@ async function handleSelfGuardar(sock, msg, clientNumber) {
   });
 }
 
+// .guardar CITANDO en el auto-chat (v14.2, Rtj 2026-11-30): Rtj cita SU
+// mensaje con precios o saludos en su chat privado y manda .guardar para
+// que el bot lo aprenda. En el auto-chat no hay conversación de cliente
+// que guardar por número (el caso 'guardar' de
+// handlePrivateAdminCommand exige <número> y nunca mira la cita), así
+// que el texto citado se guarda como dato suelto con
+// buildSelfChatKnowledgeEntries: una entrada por plataforma mencionada
+// ("¿cuánto cuesta X?" -> el texto citado) o el propio texto si no
+// menciona ninguna. Lo usa handleSelfMessage antes de caer al comando
+// normal.
+async function handleSelfGuardarQuote(sock, msg, ownerNumber, quotedText) {
+  const chatJid = msg.key.remoteJid;
+  const entries = buildSelfChatKnowledgeEntries(quotedText);
+  if (!entries.length) {
+    await sock.sendMessage(chatJid, { text: '⚠️ No encontré texto para guardar en ese mensaje citado.' });
+    return;
+  }
+  let saved = 0;
+  for (const e of entries) {
+    const entry = await addKnowledge(ownerNumber, e.question, e.answer);
+    if (entry) saved++;
+  }
+  await sock.sendMessage(chatJid, {
+    text: saved
+      ? `✅ Guardado. Ya respondo así cuando me pregunten eso:\n"${entries[0].question}"\n→ "${entries[0].answer}"`
+      : '⚠️ No se pudo guardar esa respuesta.'
+  });
+}
+
 // Comandos del dueño desde su PROPIO NÚMERO (v13.6+v13.7): Rtj atiende
 // a un cliente en un chat del 9931813099 y el bot le contesta ahí. Desde
 // ese número, el bot sí atiende comandos del dueño, aunque el resto de
@@ -961,6 +991,19 @@ async function handleSelfMessage(sock, msg) {
       if (!owner) {
         await sock.sendMessage(chatJid, { text: '⚠️ No hay ningún rentero registrado todavía. Regístralo en el panel para que el asistente privado funcione.' });
         return;
+      }
+      // v14.2: .guardar citando en el auto-chat. Rtj cita su propio
+      // mensaje (precios, saludos) y manda .guardar para que el bot lo
+      // aprenda. El caso 'guardar' de handlePrivateAdminCommand exige
+      // <número> y nunca mira la cita, así que la cita se atiende
+      // primero aquí. Sin cita, cae al comportamiento normal
+      // (.guardar <número>).
+      if (parsed.cmd === 'guardar') {
+        const quoted = getQuotedMessage(msg);
+        if (quoted && quoted.text) {
+          await handleSelfGuardarQuote(sock, msg, owner.ownerNumber, quoted.text);
+          return;
+        }
       }
       await handlePrivateAdminCommand(sock, msg, owner.ownerNumber, parsed);
       return;
@@ -1389,10 +1432,12 @@ async function startBot() {
     : await useMultiFileAuthState('./auth_info');
 
   // v12: reinicio de sesión Signal rota por variable de entorno (una sola
-  // vez, en el despliegue): RESET_SIGNAL_LID=58145737052244 borra SOLO las
+  // vez, en el despliegue): RESET_SIGNAL_LID=84276083171546 borra SOLO las
   // sesiones de ese LID de wa_auth (nunca 'creds' ni otras sesiones);
   // Baileys la restablece al siguiente mensaje de ese remitente. Quitar
-  // la variable de Render después del despliegue.
+  // la variable de Render después del despliegue. Ojo: 84276083171546 es
+  // el LID propio del bot (su número 9931813099); 58145737052244 es el
+  // LID del Business y NO es el del bot.
   if (process.env.DATABASE_URL && process.env.RESET_SIGNAL_LID) {
     for (const lid of process.env.RESET_SIGNAL_LID.split(',').map((s) => s.trim()).filter(Boolean)) {
       try {
@@ -1515,6 +1560,10 @@ async function startBot() {
       // sobre sin msg.message. Se cuenta; al tercer mensaje seguido sin
       // descifrar del mismo LID se borra SOLO su sesión para que Baileys la
       // restablezca al siguiente mensaje. Los grupos no se tocan aquí.
+      // v14.2: lo mismo vale para los mensajes PROPIOS sin descifrar (casi
+      // siempre en el auto-chat): antes solo se contaban los de clientes,
+      // así que el auto-chat roto se perdía en silencio para siempre y Rtj
+      // no recibía respuesta en su chat privado (2026-11-30).
       if (!msg.message) {
         if (!msg.key.fromMe && String(msg.key.remoteJid || '').endsWith('@lid')) {
           const lid = String(msg.key.remoteJid).split('@')[0];
@@ -1526,6 +1575,26 @@ async function startBot() {
               console.error('No se pudo reiniciar la sesión Signal de', lid, err?.message || err);
             }
           }
+        } else if (msg.key.fromMe && !String(msg.key.remoteJid || '').endsWith('@g.us')) {
+          // La sesión consigo mismo vive bajo el LID propio del socket,
+          // aunque el mensaje llegue con el número: la clave del contador
+          // es ese LID para no partir el conteo en dos. Al reiniciar se
+          // borran las dos formas si son distintas.
+          const remoteId = String(msg.key.remoteJid || '').split('@')[0];
+          const ownLid = String(sock.user?.lid || '').split('@')[0].replace(/\D/g, '');
+          const isSelf = isSelfChatJid(msg.key.remoteJid, sock.user, PHONE_NUMBER);
+          const key = isSelf && ownLid ? ownLid : remoteId;
+          if (key && brokenSessionTracker.noteUndecryptable(key) === 'reset') {
+            try {
+              let n = await resetSignalSession(key);
+              const other = isSelf && ownLid && String(remoteId).replace(/\D/g, '') !== ownLid
+                ? String(remoteId).replace(/\D/g, '') : '';
+              if (other) n += await resetSignalSession(other);
+              console.log('🔐 Sesión Signal reiniciada para el propio número', key, '| sesiones borradas:', n);
+            } catch (err) {
+              console.error('No se pudo reiniciar la sesión Signal del propio número', key, err?.message || err);
+            }
+          }
         }
         continue;
       }
@@ -1535,6 +1604,15 @@ async function startBot() {
       // en su chat consigo mismo. El resto de los mensajes del propio
       // número se sigue ignorando.
       if (msg.key.fromMe) {
+        // v14.2: un mensaje propio legible en el auto-chat marca la sesión
+        // consigo mismo como sana (limpia el contador del auto-reset de
+        // arriba, con la misma clave normalizada al LID propio); sin esto,
+        // tras un reinicio el contador ya no se podría volver a reiniciar
+        // en este proceso.
+        if (isSelfChatJid(msg.key.remoteJid, sock.user, PHONE_NUMBER)) {
+          const ownLid = String(sock.user?.lid || '').split('@')[0].replace(/\D/g, '');
+          brokenSessionTracker.noteDecrypted(ownLid || String(msg.key.remoteJid || '').split('@')[0]);
+        }
         try {
           await handleSelfMessage(sock, msg);
         } catch (err) {

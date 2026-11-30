@@ -558,9 +558,24 @@ export function buildComboRecommendation(mentionedKeys, prices, namedCombos = []
   // todos los tamaños subidos (el cliente arma el combo y elige).
   const matchingSizes = [...new Set(matching.map((c) => c.items.length))].filter((n) => prices[n] != null);
   const offerSizes = matching.length ? matchingSizes : sizes;
+  // v14.2: el precio genérico por tamaño es el más barato GLOBAL de ese
+  // tamaño; si el combo nombrado más barato CON la plataforma cuesta más
+  // (p. ej. el único cuarteto con Spotify es el Combo Especial $250 y el
+  // cuarteto más barato es $180), el genérico engaña: el cliente ve $180
+  // para un combo con Spotify que en realidad cuesta $250 (Rtj
+  // 2026-11-30). Cuando hay combos nombrados con la plataforma, el precio
+  // genérico de cada tamaño es el del combo nombrado más barato CON la
+  // plataforma de ese tamaño. Sin combos nombrados con ella, se queda el
+  // genérico (el cliente arma el combo y elige las plataformas).
+  const matchingPriceBySize = {};
+  for (const c of matching) {
+    const n = c.items.length;
+    if (matchingPriceBySize[n] == null || c.price < matchingPriceBySize[n]) matchingPriceBySize[n] = c.price;
+  }
+  const priceForSize = (n) => (matching.length && matchingPriceBySize[n] != null ? matchingPriceBySize[n] : prices[n]);
   const blocks = [];
   if (offerSizes.length) {
-    const offers = offerSizes.map((n) => `el combo de *${n} plataformas* te sale en *$${prices[n]}*`).join(' y ');
+    const offers = offerSizes.map((n) => `el combo de *${n} plataformas* te sale en *$${priceForSize(n)}*`).join(' y ');
     blocks.push(`💡 *Te conviene el combo:* ${offers}.\n` +
       `El combo incluye ${base} y las demás a elegir entre ${comboPlatformsLabel()}.\n` +
       `¿Te armo un combo o prefieres solo ${labels}?`);
@@ -1032,6 +1047,23 @@ export function extractQAPairFromQuote({ quotedText, quotedFromClient, transcrip
   return null;
 }
 
+// Entradas de conocimiento desde un mensaje citado en el auto-chat
+// (v14.2, Rtj 2026-11-30): en el auto-chat no hay pregunta de cliente
+// que emparejar, así que el texto citado se guarda como dato suelto. Si
+// menciona plataformas, la pregunta es "¿cuánto cuesta X?" por
+// plataforma (así el cliente que pregunte por ese precio la encuentra);
+// si no menciona ninguna, la pregunta es el propio texto (saludo o dato).
+// Puro y testeable; lo usa handleSelfGuardarQuote en index-render-full.js.
+export function buildSelfChatKnowledgeEntries(quotedText) {
+  const text = String(quotedText || '').trim();
+  if (!text) return [];
+  const keys = extractPlatforms(text);
+  if (keys.length) {
+    return keys.map((k) => ({ question: `¿cuánto cuesta ${platformLabel(k)}?`, answer: text }));
+  }
+  return [{ question: text, answer: text }];
+}
+
 // ---- .url (comando OCULTO, solo para el administrador) ----
 // .url [espacio] [URL]: el admin le manda una URL al bot y el bot la lee
 // para cargar información. NO aparece en ningún menú ni ayuda del cliente:
@@ -1173,17 +1205,47 @@ export function parseCatalogHtml(html) {
   return result;
 }
 
+// Etiqueta de una variante de perfil (v14.2): cuando una plataforma tiene
+// varias variantes de perfil (p. ej. Netflix compartido y Netflix
+// privado), cada una se muestra con su nombre del catálogo sin la marca,
+// para que ninguna se pierda. Si el nombre es solo la marca, es "Perfil".
+// Un "Premium" inicial se quita solo si deja algo ("Premium compartido"
+// -> "Compartido"), que es como Rtj nombra las variantes.
+export function profileVariantLabel(p) {
+  const name = String(p?.name || '').trim();
+  const brand = String(p?.brand || '').trim();
+  let label = name;
+  if (brand) {
+    const esc = brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    label = label.replace(new RegExp(`^${esc}\\s*`, 'i'), '').trim();
+  }
+  // Un "Premium" inicial se quita: es parte del nombre del catálogo, no
+  // de la variante ("Premium compartido" -> "Compartido"). Si solo queda
+  // "Premium", no es una variante: es "Perfil".
+  label = label.replace(/^premium(\s+|$)/i, '').trim();
+  // La variante se muestra con mayúscula inicial ("Compartido"): el
+  // nombre del catálogo la trae en minúscula ("Premium compartido").
+  if (label) label = label.charAt(0).toUpperCase() + label.slice(1);
+  return label || 'Perfil';
+}
+
 // Convierte lo parseado del catálogo en lo que guarda el bot:
 // stock (perfiles, cuentas completas y trámites), combos (nombrados y
 // genéricos por tamaño) y precios por plataforma (perfil/completa).
+// v14.2: una plataforma puede tener VARIAS variantes de perfil (Netflix
+// compartido $100 y Netflix privado $140). Antes byKey guardaba un solo
+// precio de perfil por plataforma y el último pisaba a los demás: el
+// compartido de $100 se perdía y el bot solo mostraba $140 y $300 (Rtj
+// 2026-11-30). Ahora se guardan todas las variantes; con una sola
+// variante el texto queda igual que antes ("Perfil $X").
 export function buildCatalogFromParsed(parsed) {
   const stockLines = [];
   const platforms = {};
   const byKey = {};
   for (const p of parsed.profiles || []) {
     stockLines.push(`• ${p.name} — Perfil: $${p.price}`);
-    byKey[p.key] = byKey[p.key] || {};
-    byKey[p.key].perfil = p.price;
+    byKey[p.key] = byKey[p.key] || { perfiles: [] };
+    byKey[p.key].perfiles.push(p);
   }
   for (const a of parsed.accounts || []) {
     stockLines.push(`• ${a.name} — Cuenta completa: $${a.price}`);
@@ -1192,7 +1254,12 @@ export function buildCatalogFromParsed(parsed) {
   }
   for (const [key, v] of Object.entries(byKey)) {
     const parts = [];
-    if (v.perfil != null) parts.push(`Perfil $${v.perfil}`);
+    const perfiles = v.perfiles || [];
+    if (perfiles.length === 1) {
+      parts.push(`Perfil $${perfiles[0].price}`);
+    } else {
+      for (const p of perfiles) parts.push(`${profileVariantLabel(p)} $${p.price}`);
+    }
     if (v.completa != null) parts.push(`Completa $${v.completa}`);
     if (parts.length) platforms[key] = parts.join(', ');
   }
@@ -1373,11 +1440,38 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
       out.nextState = 'browsing';
       return out;
     }
+    // v14.2 (Rtj 2026-11-30): si todavía no se eligió perfil o cuenta
+    // completa, NO se mandan los datos de pago todavía: primero se
+    // muestran los precios de la plataforma y se pregunta perfil o
+    // cuenta completa (igual que el paso 5). Antes el bot se iba directo
+    // a los datos y el cliente nunca elegía. Si el mensaje ya trae el
+    // tipo ("me interesa Netflix perfil") o ya se eligió antes, sí se
+    // mandan los datos.
+    const kind = detectKind(text) || savedKind;
+    if (!kind) {
+      const lines = platformPriceLines(platforms, catalog);
+      lines.push(`\n¿Te interesa *perfil* o *cuenta completa*?`);
+      out.replies.push(lines.join('\n'));
+      if (!comboOffered || platforms.some((k) => !savedPlatforms.includes(k))) {
+        if (platforms.length >= 2) {
+          const offer = buildComboOffer(platforms, prices);
+          if (offer) out.replies.push(offer);
+        } else {
+          const namedCombos = parseComboList(`${catalog.combos || ''}\n${catalog.stock || ''}`).named;
+          const rec = buildComboRecommendation(platforms, prices, namedCombos);
+          if (rec) out.replies.push(rec);
+        }
+        out.comboOffered = true;
+      }
+      out.nextState = 'asked-kind';
+      return out;
+    }
+    out.kind = kind;
     if (catalog.pago && String(catalog.pago).trim()) {
       out.replies.push(buildBankDetailsText(catalog.pago));
     } else {
       out.replies.push('Claro que sí. Te mando los datos para transferir en un momento, el administrador te los compartirá por aquí.');
-      out.notifyAdmin = { kind: 'no-pago', platforms, platformKind: savedKind };
+      out.notifyAdmin = { kind: 'no-pago', platforms, platformKind: kind };
     }
     out.nextState = 'wants';
     return out;
