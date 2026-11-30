@@ -351,6 +351,60 @@ export function buildSignalSessionResetQuery(lid) {
   };
 }
 
+// ---- v14.3 (2026-11-30): reinicio COMPLETO de una identidad Signal ----
+// Causa raíz del "Esperando mensaje" en el auto-chat: el bot SÍ recibe
+// los comandos de Rtj (el .apagar apagó el bot en el chat de Karen), pero
+// las RESPUESTAS del bot no se pueden descifrar en el teléfono de Rtj.
+// La sesión Signal del auto-chat está desincronizada en la dirección
+// SALIENTE (bot -> teléfono). Baileys guarda la sesión bajo la dirección
+// Signal <usuario>.<dispositivo> (llave `session-<usuario>.<dispositivo>`),
+// donde <usuario> sale del JID al que el bot responde. El auto-chat
+// puede llegar como LID (84276083171546@lid) o como teléfono
+// (529931813099@s.whatsapp.net), así que la sesión puede vivir bajo
+// CUALQUIER forma. El RESET_SIGNAL_LID de v14.2 solo borraba la forma
+// LID; si la respuesta se cifra con la forma teléfono, la sesión rota
+// quedaba intacta y el "Esperando mensaje" persistía. Además el
+// auto-reset de v14.2 solo cuenta mensajes ENTRANTES sin descifrar, y
+// como la entrada funciona, nunca se dispara. Por eso el reinicio tiene
+// que borrar LAS DOS FORMAS a la vez.
+
+// Formas (dígitos) de una identidad Signal: el LID y el teléfono, sin
+// duplicar si son la misma cadena. Puro, testeable.
+export function signalResetDigitForms(lid, phone) {
+  const forms = [];
+  for (const v of [lid, phone]) {
+    const d = String(v || '').split('@')[0].replace(/\D/g, '');
+    if (d && !forms.includes(d)) forms.push(d);
+  }
+  return forms;
+}
+
+// ¿Esta llave de wa_auth es una sesión Signal de esta identidad (LID o
+// teléfono)? Puro, testeable.
+export function isSignalSessionKeyForIdentity(key, lid, phone) {
+  if (typeof key !== 'string') return false;
+  return signalResetDigitForms(lid, phone).some(
+    (d) => key === `session-${d}` || key.startsWith(`session-${d}.`)
+  );
+}
+
+// Consulta de borrado COMPLETA (pura, testeable): borra las sesiones
+// Signal de la identidad en TODAS sus formas (LID y teléfono), ni una
+// más. Si solo hay una forma, equivale a buildSignalSessionResetQuery.
+export function buildSignalSessionResetQueryForIdentity(lid, phone) {
+  const forms = signalResetDigitForms(lid, phone);
+  const conditions = [];
+  const values = [];
+  for (const d of forms) {
+    values.push(`session-${d}`, `session-${d}.%`);
+    conditions.push(`key = $${values.length - 1} OR key LIKE $${values.length}`);
+  }
+  return {
+    text: `DELETE FROM wa_auth WHERE ${conditions.join(' OR ')}`,
+    values
+  };
+}
+
 // Resolver el teléfono de un LID y GUARDAR el enlace (v12, genérico para
 // CUALQUIER rentero, igual que la Tienda con tienda_identity_map): el
 // número sale del registro del panel, no de una lista fija. Pasos:
@@ -1357,7 +1411,7 @@ export function parseAdminCommand(body) {
   // Alias de encendido/apagado (Rtj 2026-11-27): .on = .activar, .off = .apagar.
   if (firstWord === 'on') return { cmd: 'activar', arg: rest, platformKey: null };
   if (firstWord === 'off') return { cmd: 'apagar', arg: rest, platformKey: null };
-  if (['stock', 'pago', 'combos', 'ver', 'borrar', 'responder', 'guardar', 'olvidar', 'url'].includes(firstWord)) {
+  if (['stock', 'pago', 'combos', 'ver', 'borrar', 'responder', 'guardar', 'olvidar', 'url', 'resetsesion'].includes(firstWord)) {
     return { cmd: firstWord, arg: rest, platformKey: null };
   }
   const platform = PLATFORMS.find((p) => p.key === firstWord || p.aliases.includes(firstWord));
@@ -1381,6 +1435,44 @@ export function resolveSelfToggleCommand(body, clientNumber) {
   const target = argNumber || String(clientNumber || '').replace(/\D/g, '');
   if (!target) return null;
   return { action: parsed.cmd === 'activar' ? 'on' : 'off', target };
+}
+
+// ---- v14.4 (2026-11-30): .apagar sin spam al cliente ----
+// Causa del spam (Rtj 2026-11-30 14:02): mandó .apagar en el chat de
+// Karen y el bot le mandó a KAREN "⏸️ El bot ya no contestará en este
+// chat..." 5-6 veces, una tras otra. Dos fallos juntos:
+//   1) handleSelfToggle mandaba la confirmación a chatJid, que es el
+//      CHAT DEL CLIENTE (Rtj manda .apagar en el chat de Karen). La
+//      regla de Rtj es: apagado = silencio total con el cliente; la
+//      frase de apagado NUNCA va a un cliente, solo a Rtj.
+//   2) El upsert no deduplica re-entregas del mismo comando: si Baileys
+//      entrega el mismo .apagar varias veces, el handler corría cada vez
+//      y mandaba la confirmación otra vez.
+// Por eso:
+//  - toggleChangesState: solo se confirma si el estado REALMENTE cambia.
+//    Una conversación sin registro está prendida por defecto
+//    (defaultConversation), así que .apagar en un chat nuevo sí cambia y
+//    .activar en un chat nuevo es no-op. Una re-entrega del mismo comando
+//    es no-op, sin mensaje.
+//  - buildSelfToggleConfirmText: el texto de confirmación (igual que
+//    antes) para mandárselo solo a Rtj en su auto-chat, nunca al cliente.
+export function toggleChangesState(conv, action) {
+  const enabled = conv ? conv.chatEnabled !== false : true;
+  if (action === 'off') return enabled === true;
+  if (action === 'on') return enabled === false;
+  return false;
+}
+
+export function buildSelfToggleConfirmText(action, target, clientNumber) {
+  const same = String(target || '').replace(/\D/g, '') === String(clientNumber || '').replace(/\D/g, '');
+  if (action === 'off') {
+    return same
+      ? '⏸️ El bot ya no contestará en este chat hasta que lo prendas con .activar.'
+      : `⏸️ El bot ya no contestará en el chat de ${target} hasta que lo vuelvas a activar con .activar ${target}.`;
+  }
+  return same
+    ? '✅ El bot vuelve a contestar en este chat.'
+    : `✅ El bot vuelve a contestar en el chat de ${target}.`;
 }
 
 // Decide qué responderle a un cliente en privado.

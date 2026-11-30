@@ -72,6 +72,8 @@ import {
   parseAdminCommand,
   resolveOwnerForClient,
   resolveSelfToggleCommand,
+  toggleChangesState,
+  buildSelfToggleConfirmText,
   isSelfChatJid,
   getQuotedMessage,
   numberCandidates,
@@ -110,7 +112,7 @@ import {
   wrapSendMessageForRetryCache,
   sendWithRetry
 } from './privado-logica.js';
-import { usePgAuthState, resetSignalSessionForLid } from './pg-auth.js';
+import { usePgAuthState, resetSignalSessionForLid, resetSignalSessionForIdentity } from './pg-auth.js';
 
 // Pie de firma en grupos (v12, Rtj 2026-11-28 14:14): TODOS los mensajes
 // del bot en grupos llevan el pie "Streaming Bot — no me mandes mensajes,
@@ -147,7 +149,23 @@ async function resetSignalSession(lid) {
   return resetSignalSessionForLid(lid);
 }
 
+// v14.3: reinicio COMPLETO de una identidad Signal (LID + teléfono).
+// Borra las sesiones de TODAS las formas de la identidad; sin
+// DATABASE_URL no se hace nada. Es el que hay que usar para el
+// auto-chat, cuya sesión puede vivir bajo el LID o bajo el número.
+async function resetSignalSessionIdentity(lid, phone) {
+  if (!process.env.DATABASE_URL) {
+    console.log('🔐 Sin DATABASE_URL: reinicio completo de sesión Signal no disponible en local para', lid, phone);
+    return 0;
+  }
+  return resetSignalSessionForIdentity(lid, phone);
+}
+
 const PHONE_NUMBER = process.env.BOT_PHONE || '529931813099';
+// LID propio del bot (su número 9931813099; Rtj 2026-11-30): se usa para
+// saber cuándo un RESET_SIGNAL_LID pide reiniciar la sesión del propio
+// auto-chat, que hay que borrar en sus DOS formas (LID y teléfono, v14.3).
+const BOT_LID = process.env.BOT_LID || '84276083171546';
 const USE_PAIRING_CODE = true;
 const PANEL_PORT = Number(process.env.PANEL_PORT || 3000);
 
@@ -810,6 +828,15 @@ async function handleClientActivation(sock, msg, clientNumber) {
 // manda el comando (NO el asistente completo: ese se apaga con .apagar
 // desde el Business, como siempre). Prender un chat exige el panel, como
 // en .activar <número>; apagarlo no.
+// JID del auto-chat (el propio número del bot): el único canal privado
+// con Rtj. Las confirmaciones de .activar/.apagar van aquí, NUNCA al
+// chat del cliente (v14.4).
+function selfChatJid(sock) {
+  const id = sock?.user?.id;
+  if (id) return String(id);
+  return PHONE_NUMBER + '@s.whatsapp.net';
+}
+
 async function handleSelfToggle(sock, msg) {
   const chatJid = msg.key.remoteJid;
   if (chatJid.endsWith('@g.us')) return;
@@ -839,25 +866,26 @@ async function handleSelfToggle(sock, msg) {
   const owner = await getOwner(routed.ownerNumber);
   if (!owner) return;
   const target = toggle.target;
+  // v14.4 (Rtj 2026-11-30 14:02): la confirmación NUNCA va al chat del
+  // cliente. Rtj mandó .apagar en el chat de Karen y el bot le contestó
+  // ahí: Karen vio "El bot ya no contestará..." 5-6 veces (el upsert no
+  // deduplica re-entregas del mismo comando). Apagado = silencio total
+  // con el cliente; la confirmación va solo a Rtj en su auto-chat, y
+  // solo si el estado realmente cambia (una re-entrega es no-op).
+  const conv = await getConversation(owner.ownerNumber, target);
+  if (!toggleChangesState(conv, toggle.action)) return;
+  const adminJid = selfChatJid(sock);
   if (toggle.action === 'off') {
     await setChatEnabled(owner.ownerNumber, target, false);
-    await sock.sendMessage(chatJid, {
-      text: target === String(clientNumber).replace(/\D/g, '')
-        ? '⏸️ El bot ya no contestará en este chat hasta que lo prendas con .activar.'
-        : `⏸️ El bot ya no contestará en el chat de ${target} hasta que lo vuelvas a activar con .activar ${target}.`
-    });
+    await sock.sendMessage(adminJid, { text: buildSelfToggleConfirmText('off', target, clientNumber) });
     return;
   }
   if (!owner.panelActive) {
-    await sock.sendMessage(chatJid, { text: '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que .activar funcione.' });
+    await sock.sendMessage(adminJid, { text: '⛔ Tu asistente privado no está activado desde el panel. Actívalo en el panel (sub-menú Bots de chat privado) para que .activar funcione.' });
     return;
   }
   await setChatEnabled(owner.ownerNumber, target, true);
-  await sock.sendMessage(chatJid, {
-    text: target === String(clientNumber).replace(/\D/g, '')
-      ? '✅ El bot vuelve a contestar en este chat.'
-      : `✅ El bot vuelve a contestar en el chat de ${target}.`
-  });
+  await sock.sendMessage(adminJid, { text: buildSelfToggleConfirmText('on', target, clientNumber) });
 }
 
 // .guardar CITANDO un mensaje (v13.7, Rtj 2026-11-29 13:12): Rtj cita
@@ -1254,6 +1282,31 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
     await sock.sendMessage(chatJid, { text: '⏸️ Tu asistente privado está *apagado*. No contestará en privado hasta que lo prendas con *.activar*.' });
     return;
   }
+  // .resetsesion — comando OCULTO, solo para el admin: NO aparece en
+  // ningún menú ni ayuda. Reinicia COMPLETO la sesión Signal del
+  // auto-chat (v14.3, 2026-11-30): borra las sesiones del LID propio Y
+  // del número, para que Baileys establezca una sesión nueva al siguiente
+  // envío y el teléfono de Rtj pueda descifrar las respuestas. Es el
+  // arreglo del "Esperando mensaje" que persistió tras v14.2: el bot SÍ
+  // recibe los comandos (el .apagar apagó el bot en el chat de Karen),
+  // pero sus respuestas no se descifran en el teléfono de Rtj porque la
+  // sesión saliente está desincronizada y el reinicio anterior solo
+  // borraba la forma LID. El bot recibe este comando aunque el auto-chat
+  // muestre "Esperando mensaje", así que Rtj lo puede usar para
+  // arreglarlo sin redesplegar. La confirmación se manda DESPUÉS del
+  // reinicio, así que ya usa la sesión nueva y debería verse.
+  if (cmd === 'resetsesion') {
+    const ownLid = String(sock.user?.lid || '').split('@')[0].replace(/\D/g, '') || String(BOT_LID).split('@')[0].replace(/\D/g, '');
+    let n = 0;
+    try {
+      n = await resetSignalSessionIdentity(ownLid, PHONE_NUMBER);
+    } catch (err) {
+      await sock.sendMessage(chatJid, { text: '⚠️ No pude reiniciar la sesión: ' + (err?.message || err) });
+      return;
+    }
+    await sock.sendMessage(chatJid, { text: `🔐 Sesión del auto-chat reiniciada (${n} llave${n === 1 ? '' : 's'} borrada${n === 1 ? '' : 's'}). Mándame un mensaje para probar que ya te contesto.` });
+    return;
+  }
   if (cmd === 'menu') {
     await sock.sendMessage(chatJid, { text: PRIVATE_ADMIN_MENU });
     return;
@@ -1438,10 +1491,19 @@ async function startBot() {
   // la variable de Render después del despliegue. Ojo: 84276083171546 es
   // el LID propio del bot (su número 9931813099); 58145737052244 es el
   // LID del Business y NO es el del bot.
+  // v14.3: cuando el LID es el PROPIO del bot, se borran las DOS formas
+  // de la identidad (LID y teléfono): la sesión del auto-chat puede vivir
+  // bajo cualquiera de las dos, y borrar solo el LID dejó la sesión rota
+  // intacta (el "Esperando mensaje" siguió tras v14.2). Para otros LIDs
+  // (clientes) se borra solo su LID, como antes.
   if (process.env.DATABASE_URL && process.env.RESET_SIGNAL_LID) {
     for (const lid of process.env.RESET_SIGNAL_LID.split(',').map((s) => s.trim()).filter(Boolean)) {
       try {
-        const n = await resetSignalSessionForLid(lid);
+        const entryDigits = String(lid).split('@')[0].replace(/\D/g, '');
+        const ownDigits = String(BOT_LID).split('@')[0].replace(/\D/g, '');
+        const n = entryDigits && entryDigits === ownDigits
+          ? await resetSignalSessionIdentity(lid, PHONE_NUMBER)
+          : await resetSignalSessionForLid(lid);
         console.log('🔐 RESET_SIGNAL_LID: sesiones Signal borradas para', lid, ':', n);
       } catch (err) {
         console.error('RESET_SIGNAL_LID falló para', lid, err?.message || err);
@@ -1586,10 +1648,12 @@ async function startBot() {
           const key = isSelf && ownLid ? ownLid : remoteId;
           if (key && brokenSessionTracker.noteUndecryptable(key) === 'reset') {
             try {
-              let n = await resetSignalSession(key);
+              // v14.3: reinicio COMPLETO en una sola llamada (LID + número).
+              // La sesión del auto-chat puede vivir bajo cualquiera de las
+              // dos formas; borrar solo una dejaba la rota intacta.
               const other = isSelf && ownLid && String(remoteId).replace(/\D/g, '') !== ownLid
                 ? String(remoteId).replace(/\D/g, '') : '';
-              if (other) n += await resetSignalSession(other);
+              const n = await resetSignalSessionIdentity(key, other);
               console.log('🔐 Sesión Signal reiniciada para el propio número', key, '| sesiones borradas:', n);
             } catch (err) {
               console.error('No se pudo reiniciar la sesión Signal del propio número', key, err?.message || err);
