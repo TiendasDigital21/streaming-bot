@@ -207,6 +207,27 @@ export async function setCatalogText(ownerNumber, key, value) {
   return cat;
 }
 
+// URL del catálogo del rentero (v14, Rtj 2026-11-30 02:39): se guarda
+// cuando .url carga con éxito un catálogo Neocities/web, para que el bot
+// pueda buscar los precios en tiempo real en preguntas de precios. Vive
+// en el mismo objeto del catálogo (privado_catalog.data), como el stock.
+// Rtj tiene que reenviar .url una vez tras el despliegue para que quede
+// guardada (las filas viejas no traen catalogUrl).
+export async function getCatalogUrl(ownerNumber) {
+  const cat = await getCatalog(ownerNumber);
+  return cat.catalogUrl ? String(cat.catalogUrl) : '';
+}
+
+export async function setCatalogUrl(ownerNumber, url) {
+  const cat = await getCatalog(ownerNumber);
+  cat.catalogUrl = String(url || '').trim();
+  await getPool().query(
+    'INSERT INTO privado_catalog (owner_number, data) VALUES ($1, $2) ON CONFLICT (owner_number) DO UPDATE SET data = EXCLUDED.data',
+    [cleanNumber(ownerNumber), cat]
+  );
+  return cat;
+}
+
 // ---- Conversaciones con clientes (por rentero) ----
 
 export function defaultConversation(ownerNumber, clientNumber, clientName = '') {

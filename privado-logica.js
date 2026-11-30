@@ -572,6 +572,33 @@ export function detectAskCombo(text) {
   return /\bcombos?\b/.test(norm(text));
 }
 
+// ¿El mensaje trae un ACCESO (credenciales) en lugar de una pregunta?
+// (v14, Rtj 2026-11-30 02:42): el proveedor le manda a Rtj un acceso en
+// privado (perfil de Netflix, ChatGPT, Disney...) y el bot NO debe
+// responder nada: ni precios ni "Te escucho". Un acceso trae credenciales:
+// una dirección de correo JUNTO con palabras de credenciales
+// (contraseña, clave, password, usuario, pin), o "correo" +
+// "contraseña/clave", o "acceso" + credenciales. Una pregunta ("¿cuánto
+// cuesta Netflix?", "¿tienes Disney?") NO es un acceso: no trae correo
+// ni palabras de credenciales.
+// El correo se busca en el texto crudo (norm() rompe @ y .); las palabras
+// en el texto normalizado (sin acentos, en minúsculas).
+const EMAIL_RE = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
+export function detectAccess(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return false;
+  const t = norm(raw);
+  const hasEmail = EMAIL_RE.test(raw);
+  const hasCredWord = /contrasena|clave|password|usuario|\bpin\b/.test(t);
+  // Correo + palabra de credenciales ("correo: ana@gmail.com contraseña: x").
+  if (hasEmail && hasCredWord) return true;
+  // "correo" + "contraseña/clave" (sin correo visible, pero es un acceso).
+  if (/\bcorreo\b/.test(t) && /contrasena|clave|password/.test(t)) return true;
+  // "acceso" + credenciales (correo o palabra de credenciales).
+  if (/\bacceso\b/.test(t) && (hasEmail || hasCredWord)) return true;
+  return false;
+}
+
 // Tamaño del combo que pide el cliente (2, 3 o 4), o null si no dice.
 // "Dúo" = 2, "Trío" = 3, "Cuarteto" = 4; también "dos", "tres" y
 // "cuatro". El número solo cuenta si la palabra "combo" está en el
@@ -1126,6 +1153,38 @@ export function buildCatalogFromParsed(parsed) {
   };
 }
 
+// v14 (Rtj 2026-11-30 02:39): precios en tiempo real desde el catálogo.
+// Descarga el catálogo del rentero en vivo y devuelve el catálogo FRESCO
+// para usarlo SOLO en esta respuesta (NO sobrescribe lo guardado). Si la
+// descarga o el parseo fallan, o el parseo sale vacío, devuelve null y el
+// que llama usa el catálogo guardado en silencio. fetchFn se pasa como
+// parámetro para que los tests puedan usar un fetch falso.
+// El pago guardado no se toca (el catálogo no trae datos bancarios) y la
+// URL guardada se conserva. Si el catálogo fresco no trae combos ni
+// plataformas, se conservan los guardados (como hace .url al importar).
+export async function refreshCatalogFromUrl(fetchFn, url, storedCatalog = {}) {
+  const target = String(url || '').trim();
+  if (!target || typeof fetchFn !== 'function') return null;
+  try {
+    const res = await fetchFn(target, {
+      signal: AbortSignal.timeout(10000),
+      headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36' }
+    });
+    if (!res.ok) return null;
+    const parsed = parseCatalogHtml(await res.text());
+    if (!parsed.profiles.length && !parsed.accounts.length && !parsed.combos.length && !parsed.procedures.length && !parsed.genericLines.length) return null;
+    const built = buildCatalogFromParsed(parsed);
+    return {
+      ...storedCatalog,
+      stock: built.stock || storedCatalog.stock || '',
+      combos: built.combos || storedCatalog.combos || '',
+      platforms: Object.keys(built.platforms || {}).length ? built.platforms : (storedCatalog.platforms || {})
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 // Resumen que le manda el bot al admin después de leer una URL.
 export function formatUrlImportSummary(parsed, url) {
   const counts = [];
@@ -1203,13 +1262,24 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
   // de los dos textos juntos. Sin combos subidos no hay precios de combo.
   const prices = parseComboPrices(`${catalog.combos || ''}\n${catalog.stock || ''}`);
   const stockText = buildStockText(catalog);
-  const out = { replies: [], nextState: state || 'greeted', platforms: savedPlatforms, kind: savedKind, comboOffered, kbUsed: false, kbId: null, notifyAdmin: null };
+  const out = { replies: [], nextState: state || 'greeted', platforms: savedPlatforms, kind: savedKind, comboOffered, kbUsed: false, kbId: null, notifyAdmin: null, isAccess: false };
 
   // 1) Imagen = comprobante (en cualquier momento de la conversación).
   if (hasImage) {
     out.replies.push(buildReceiptAck());
     out.nextState = 'receipt';
     out.notifyAdmin = { kind: 'receipt', platforms: savedPlatforms, platformKind: savedKind };
+    return out;
+  }
+
+  // 1b) Acceso (v14, Rtj 2026-11-30 02:42): el proveedor (o un cliente)
+  // manda credenciales (correo + contraseña) en privado. El bot se queda
+  // COMPLETAMENTE callado: no responde nada, no avisa al admin, no
+  // aprende de ese mensaje. Va ANTES que detectAskPlatform, porque un
+  // acceso con "¿ya te llegó?" se tomaba como pregunta y soltaba precios,
+  // y sin "?" el paso 5 contestaba "Te escucho. ¿Qué necesitas de X?".
+  if (detectAccess(text)) {
+    out.isAccess = true;
     return out;
   }
 

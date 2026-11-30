@@ -161,6 +161,24 @@ export function setCatalogText(ownerNumber, key, value) {
   return cat;
 }
 
+// URL del catálogo del rentero (v14): misma API que pg-privado.js, en
+// ./privado_db.json. Se guarda cuando .url carga un catálogo con éxito.
+export function getCatalogUrl(ownerNumber) {
+  const db = loadDB();
+  const cat = db.catalog[cleanNumber(ownerNumber)];
+  return cat && cat.catalogUrl ? String(cat.catalogUrl) : '';
+}
+
+export function setCatalogUrl(ownerNumber, url) {
+  const db = loadDB();
+  const num = cleanNumber(ownerNumber);
+  const cat = db.catalog[num] || { stock: '', pago: '', combos: '', platforms: {} };
+  cat.catalogUrl = String(url || '').trim();
+  db.catalog[num] = cat;
+  saveDB(db);
+  return cat;
+}
+
 // ---- Conversaciones con clientes (por rentero) ----
 
 function convKey(ownerNumber, clientNumber) {

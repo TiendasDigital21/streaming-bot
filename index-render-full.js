@@ -49,6 +49,7 @@ const {
   setChatEnabled,
   getCatalog,
   setCatalogText,
+  setCatalogUrl,
   defaultConversation,
   getConversation,
   saveConversation,
@@ -75,6 +76,11 @@ import {
   numberCandidates,
   extractQAPairFromQuote,
   decideClientReply,
+  detectAccess,
+  detectAskStock,
+  detectAskPlatform,
+  detectAskCombo,
+  refreshCatalogFromUrl,
   canPrivateBotReply,
   buildClientActivatedReply,
   buildStockText,
@@ -1009,11 +1015,23 @@ async function handlePrivateMessage(sock, msg) {
   const gate = canPrivateBotReply({ owner, conv });
   if (!gate.ok) return;
 
-  const catalog = await getCatalog(owner.ownerNumber);
+  let catalog = await getCatalog(owner.ownerNumber);
   const kbEntries = await listKnowledge(owner.ownerNumber);
 
   if (body) await appendTranscript(owner.ownerNumber, clientNumber, 'client', body);
   else if (hasImage) await appendTranscript(owner.ownerNumber, clientNumber, 'client', '[imagen]');
+
+  // v14 (Rtj 2026-11-30 02:39): precios en tiempo real. Si el cliente
+  // pregunta precios y el rentero guardó la URL de su catálogo con .url,
+  // descargar el catálogo en vivo y usar los precios frescos SOLO para
+  // esta respuesta (sin tocar lo guardado). Si la descarga o el parseo
+  // fallan, usar el catálogo guardado en silencio. Solo se descarga en
+  // preguntas de precios, nunca en cada mensaje; y nunca si el mensaje
+  // es un acceso (credenciales).
+  if (body && !detectAccess(body) && catalog.catalogUrl && (detectAskStock(body) || detectAskPlatform(body) || detectAskCombo(body))) {
+    const fresh = await refreshCatalogFromUrl(fetch, catalog.catalogUrl, catalog);
+    if (fresh) catalog = fresh;
+  }
 
   const result = decideClientReply({ text: body, hasImage, conv, catalog, kbEntries, now: Date.now() });
   for (const reply of result.replies) {
@@ -1194,6 +1212,10 @@ async function handlePrivateAdminCommand(sock, msg, ownerNumber, parsed) {
       for (const [key, val] of Object.entries(built.platforms)) {
         await setCatalogText(ownerNumber, key, val);
       }
+      // v14: guardar la URL del catálogo para buscar precios en tiempo
+      // real en preguntas de precios. Solo cuando cargó con éxito (si el
+      // parseo salió vacío, arriba ya se avisó y se salió sin guardar).
+      await setCatalogUrl(ownerNumber, target);
       await sock.sendMessage(chatJid, { text: formatUrlImportSummary(parsed, target) });
     } catch (err) {
       await sock.sendMessage(chatJid, { text: `❌ No pude leer esa URL (${err?.message || 'error de conexión'}). Revisa el enlace e inténtalo de nuevo.` });
