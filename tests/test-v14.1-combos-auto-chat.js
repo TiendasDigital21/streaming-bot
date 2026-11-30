@@ -128,12 +128,16 @@ test('v14.1: "tienes combos" sin plataforma sigue listando todos', () => {
 
 // ---- isSelfChatJid: el auto-chat se detecta por la identidad del socket ----
 
-const BOT_USER = { id: '529931813099@s.whatsapp.net', lid: '58145737052244@lid', jid: '529931813099@s.whatsapp.net' };
+// v14.2: el LID propio del bot es 84276083171546 (el de su número
+// 9931813099). El 58145737052244 es el LID del Business (9934076547), no
+// del bot: la fixture vieja probaba el auto-chat contra el LID
+// equivocado y nunca verificó la detección con el LID real.
+const BOT_USER = { id: '529931813099@s.whatsapp.net', lid: '84276083171546@lid', jid: '529931813099@s.whatsapp.net' };
 
 test('v14.1: el auto-chat se detecta aunque llegue como LID', () => {
   // El auto-chat con el LID propio: antes se perdía porque resolver el
   // LID a número fallaba y el bot lo trataba como chat de cliente.
-  assert.equal(isSelfChatJid('58145737052244@lid', BOT_USER, '529931813099'), true);
+  assert.equal(isSelfChatJid('84276083171546@lid', BOT_USER, '529931813099'), true);
   assert.equal(isSelfChatJid('529931813099@s.whatsapp.net', BOT_USER, '529931813099'), true);
   assert.equal(isSelfChatJid('9931813099@s.whatsapp.net', BOT_USER, '529931813099'), true, 'el número sin 52 también es el auto-chat');
 });
@@ -147,6 +151,6 @@ test('v14.1: un chat de cliente NO es el auto-chat', () => {
 test('v14.1: sin sock.user el LID propio no se puede confirmar (por eso se usa el socket)', () => {
   // Sin la identidad del socket, un LID no se puede ligar al número del
   // bot: este es el hueco que dejaba .url y .activar en silencio.
-  assert.equal(isSelfChatJid('58145737052244@lid', null, '529931813099'), false);
+  assert.equal(isSelfChatJid('84276083171546@lid', null, '529931813099'), false);
   assert.equal(isSelfChatJid('9931813099@s.whatsapp.net', null, '529931813099'), true, 'por número sí se detecta sin el socket');
 });
