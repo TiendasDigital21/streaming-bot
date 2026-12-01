@@ -3,9 +3,7 @@ import path from 'path';
 import http from 'http';
 import makeWASocket, {
   useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestBaileysVersion,
-  fetchLatestWaWebVersion
+  DisconnectReason
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 // Persistencia externa total: si hay DATABASE_URL, grupos y temporizadores
@@ -1511,29 +1509,14 @@ async function startBot() {
       }
     }
   }
-  // v14.5 (2026-11-30): WhatsApp rechaza la versión web vieja con 405/428.
-  // fetchLatestBaileysVersion devuelve la versión del repo de Baileys
-  // (2.3000.1043857760), que ya está obsoleta y WhatsApp ya no la acepta.
-  // fetchLatestWaWebVersion lee la versión en vivo de web.whatsapp.com
-  // (2.3000.1056633114) y es la que WhatsApp acepta. Si la consulta en
-  // vivo falla, se usa la de Baileys como respaldo. Se revisa isLatest
-  // porque si la consulta falla, Baileys devuelve en silencio la versión
-  // vieja incluida en el paquete, que es la que causa el ciclo 405.
-  let version;
-  try {
-    const waWeb = await fetchLatestWaWebVersion();
-    if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
-      version = waWeb.version;
-    } else {
-      console.error('fetchLatestWaWebVersion no es la última, usando Baileys:', JSON.stringify(waWeb));
-    }
-  } catch (err) {
-    console.error('fetchLatestWaWebVersion falló, usando Baileys:', err?.message || err);
-  }
-  if (!version) {
-    const baileysVer = await fetchLatestBaileysVersion();
-    version = baileysVer.version;
-  }
+  // v14.6 (2026-11-30): la versión web se fija directamente.
+  // WhatsApp bloquea con 429 la consulta de la versión en vivo
+  // (web.whatsapp.com/sw.js) por los reintentos desde la IP de Render,
+  // y la versión de Baileys (2.3000.1043857760) ya está obsoleta y
+  // WhatsApp la rechaza con 405. Se usa la versión en vivo conocida
+  // [2,3000,1056633114]. Si WhatsApp la vuelve obsoleta, hay que
+  // actualizar este número.
+  const version = [2, 3000, 1056633114];
   console.log('Versión de WhatsApp Web en uso:', JSON.stringify(version));
 
   const sock = makeWASocket({
