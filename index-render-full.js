@@ -71,6 +71,7 @@ import {
   parseAdminCommand,
   resolveOwnerForClient,
   resolveSelfToggleCommand,
+  resolveSelfMessageAction,
   toggleChangesState,
   buildSelfToggleConfirmText,
   isSelfChatJid,
@@ -1006,6 +1007,9 @@ async function handleSelfGuardarQuote(sock, msg, ownerNumber, quotedText) {
 //   mensaje (v13.7, para enseñarle al bot cómo responde Rtj).
 // En grupos no se atiende nada del propio número (la lógica de grupos
 // queda TAL CUAL, como pidió Rtj).
+// El enrutado (qué acción toca) vive en resolveSelfMessageAction
+// (privado-logica.js, Rtj 2026-12-01) para poder probarlo sin Baileys:
+// solo chat privado y solo comandos con punto, para no crear bucles.
 async function handleSelfMessage(sock, msg) {
   const chatJid = msg.key.remoteJid;
   if (chatJid.endsWith('@g.us')) return;
@@ -1027,55 +1031,57 @@ async function handleSelfMessage(sock, msg) {
   const isSelfChat = isSelfChatJid(chatJid, sock.user, PHONE_NUMBER) ||
     numberCandidates(clientDigits).includes(botDigits) ||
     numberCandidates(botDigits).includes(clientDigits);
-  if (isSelfChat) {
+  // Enrutado de mensajes del propio número (Rtj 2026-12-01): solo en
+  // chat privado y solo comandos con punto (.pago, .stock, .guardar...),
+  // para no crear bucles (las respuestas del bot nunca empiezan con
+  // punto). En grupos no se atiende nada del propio número.
+  const { action, parsed } = resolveSelfMessageAction({ isGroup: false, isSelfChat, body });
+  if (action === 'ignore') return;
+  if (action === 'test') {
     // En el auto-chat el bot NUNCA se queda callado: quien escribe es
-    // Rtj, el admin, probando o configurando el bot. Los comandos van al
-    // dueño por defecto; las preguntas en texto plano se contestan como
-    // a un cliente (para que Rtj vea lo mismo que vería un cliente).
-    if (body.trim().startsWith('.')) {
-      const parsed = parseAdminCommand(body);
-      if (!parsed) return;
-      // El dueño para los comandos: el dueño por defecto, o el primer
-      // rentero si el asistente está apagado. getDefaultOwner exige
-      // activo+panel, y .activar sirve justo para prenderlo: si se exige
-      // que ya esté prendido, .activar nunca llega y queda en silencio
-      // (el bot no contestaba .activar ni .url en el auto-chat).
-      const def = await getDefaultOwner();
-      const owner = def || (await listOwners())[0];
-      if (!owner) {
-        await sock.sendMessage(chatJid, { text: '⚠️ No hay ningún rentero registrado todavía. Regístralo en el panel para que el asistente privado funcione.' });
-        return;
-      }
-      // v14.2: .guardar citando en el auto-chat. Rtj cita su propio
-      // mensaje (precios, saludos) y manda .guardar para que el bot lo
-      // aprenda. El caso 'guardar' de handlePrivateAdminCommand exige
-      // <número> y nunca mira la cita, así que la cita se atiende
-      // primero aquí. Sin cita, cae al comportamiento normal
-      // (.guardar <número>).
-      if (parsed.cmd === 'guardar') {
-        const quoted = getQuotedMessage(msg);
-        if (quoted && quoted.text) {
-          await handleSelfGuardarQuote(sock, msg, owner.ownerNumber, quoted.text);
-          return;
-        }
-      }
-      await handlePrivateAdminCommand(sock, msg, owner.ownerNumber, parsed);
-      return;
-    }
+    // Rtj, el admin, probando o configurando el bot. Las preguntas en
+    // texto plano se contestan como a un cliente (para que Rtj vea lo
+    // mismo que vería un cliente).
     await handleSelfChatTest(sock, msg, clientNumber);
     return;
   }
-  // Chat de un cliente: solo .apagar/.activar y .guardar; el resto de lo
-  // que Rtj escribe ahí son sus palabras al cliente y el bot no contesta.
-  if (!body.trim().startsWith('.')) return;
-  const parsed = parseAdminCommand(body);
-  if (!parsed) return;
-  if (parsed.cmd === 'activar' || parsed.cmd === 'apagar') {
+  if (action === 'toggle') {
     await handleSelfToggle(sock, msg);
     return;
   }
-  if (parsed.cmd === 'guardar') {
+  if (action === 'guardar') {
     await handleSelfGuardar(sock, msg, clientNumber);
+    return;
+  }
+  // action === 'admin': auto-chat. TODOS los comandos de admin van al
+  // dueño por defecto (.stock, .pago, .guardar, .ver, .conversaciones,
+  // .url...). Así Rtj ya no depende del Business.
+  {
+    // El dueño para los comandos: el dueño por defecto, o el primer
+    // rentero si el asistente está apagado. getDefaultOwner exige
+    // activo+panel, y .activar sirve justo para prenderlo: si se exige
+    // que ya esté prendido, .activar nunca llega y queda en silencio
+    // (el bot no contestaba .activar ni .url en el auto-chat).
+    const def = await getDefaultOwner();
+    const owner = def || (await listOwners())[0];
+    if (!owner) {
+      await sock.sendMessage(chatJid, { text: '⚠️ No hay ningún rentero registrado todavía. Regístralo en el panel para que el asistente privado funcione.' });
+      return;
+    }
+    // v14.2: .guardar citando en el auto-chat. Rtj cita su propio
+    // mensaje (precios, saludos) y manda .guardar para que el bot lo
+    // aprenda. El caso 'guardar' de handlePrivateAdminCommand exige
+    // <número> y nunca mira la cita, así que la cita se atiende
+    // primero aquí. Sin cita, cae al comportamiento normal
+    // (.guardar <número>).
+    if (parsed.cmd === 'guardar') {
+      const quoted = getQuotedMessage(msg);
+      if (quoted && quoted.text) {
+        await handleSelfGuardarQuote(sock, msg, owner.ownerNumber, quoted.text);
+        return;
+      }
+    }
+    await handlePrivateAdminCommand(sock, msg, owner.ownerNumber, parsed);
     return;
   }
 }

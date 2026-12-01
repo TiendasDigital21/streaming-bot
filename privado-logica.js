@@ -4,9 +4,11 @@
 // Flujo de Rtj (2026-11-27): el mismo bot, en el mismo número, también
 // contesta en chats privados. El admin sube en privado stock/plataformas/
 // precios y el bot los lee; saluda, pregunta perfil o completa, manda el
-// stock, recomienda combos, con "quiero" manda los datos bancarios y pide
-// el comprobante, detecta la imagen del comprobante y avisa al admin para
-// que él mande los accesos manualmente (el bot NO entrega accesos).
+// stock, con "quiero" manda los datos bancarios y pide el comprobante,
+// detecta la imagen del comprobante y avisa al admin para que él mande
+// los accesos manualmente (el bot NO entrega accesos). Los combos solo se
+// muestran si el cliente los pide (.combos o "tienes combos"): el bot ya
+// NO los ofrece por su cuenta (Rtj 2026-12-01).
 // Seguimiento a los 10 minutos si el cliente tarda; despedida si no contesta.
 
 export const FOLLOWUP_MS = 10 * 60 * 1000; // 10 minutos sin respuesta -> seguimiento
@@ -621,6 +623,11 @@ export function comboContainsPlatform(combo, platformKeys) {
 // cliente elige las plataformas, incluida la que preguntó. El dúo queda
 // al final como opción más barata cuando ningún combo con la plataforma
 // es dúo.
+// NOTA (Rtj 2026-12-01): decideClientReply ya NO llama a esta función
+// por su cuenta. Los combos solo se muestran si el cliente los pide
+// (.combos o "tienes combos", paso 4b). La función se conserva porque
+// es la que arma la recomendación cuando sí se piden y los tests la
+// cubren; no borrarla.
 export function buildComboRecommendation(mentionedKeys, prices, namedCombos = []) {
   const sizes = [2, 3, 4].filter((n) => prices[n] != null);
   if (!sizes.length) return null;
@@ -726,6 +733,22 @@ export function detectAskPlatform(text) {
 // caía en "No te entendí" (Rtj 2026-11-29 11:27).
 export function detectAskCombo(text) {
   return /\bcombos?\b/.test(norm(text));
+}
+
+// ¿El cliente pregunta CÓMO pagar / transferir? (Rtj 2026-12-01): cuando
+// preguntan cómo pagan, el bot les da los datos para transferir (.pago).
+// Antes caía en "No te entendí" porque ningún paso lo detectaba: solo se
+// mandaban los datos con "quiero" y el tipo ya elegido. "Ya pagué" no es
+// preguntar (es avisar que pagó) y no entra aquí.
+export function detectAskPayment(text) {
+  const t = norm(text);
+  if (/como (pagar|pago|le pago|te pago|le hago para pagar)/.test(t)) return true;
+  if (/como (transfiero|te transfiero|le transfiero)/.test(t)) return true;
+  if (/donde (pago|te pago|le pago)/.test(t)) return true;
+  if (/metodo(s)? de pago/.test(t) || /forma(s)? de pago/.test(t)) return true;
+  if (/datos (bancarios|para transferir|para pagar)/.test(t)) return true;
+  if (/a que cuenta/.test(t)) return true;
+  return false;
 }
 
 // ¿El mensaje trae un ACCESO (credenciales) en lugar de una pregunta?
@@ -1455,6 +1478,37 @@ export function parseAdminCommand(body) {
   return null;
 }
 
+// Qué hacer con un mensaje enviado desde el PROPIO NÚMERO del bot
+// (fromMe), en un chat privado. (Rtj 2026-12-01): Rtj usa el teléfono
+// del bot (9931813099) para mandarle comandos en su chat privado con el
+// bot (wa.me/529931813099), como cargar los datos bancarios con .pago,
+// igual que los admins en los grupos. Las respuestas del bot nunca
+// empiezan con punto, así que procesar solo comandos con punto no crea
+// bucles: el bot nunca se contesta a sí mismo.
+// - En grupos: siempre se ignora (el bot no se contesta a sí mismo).
+// - En el auto-chat (chat consigo mismo): TODOS los comandos de admin
+//   (.pago, .stock, .combos, .url, .guardar, .ver...) van al dueño por
+//   defecto; el texto plano se contesta como a un cliente (prueba).
+// - En el chat de un cliente: solo .activar/.apagar y .guardar; el resto
+//   se ignora (las palabras de Rtj al cliente no son comandos y la
+//   confirmación de un comando de admin nunca debe llegarle al cliente).
+// Solo el dueño puede usarlo: los mensajes fromMe solo pueden venir de
+// la propia cuenta del bot, que es del dueño.
+// Devuelve { action: 'ignore'|'admin'|'test'|'toggle'|'guardar', parsed }.
+export function resolveSelfMessageAction({ isGroup = false, isSelfChat = false, body = '' } = {}) {
+  if (isGroup) return { action: 'ignore', parsed: null };
+  const text = String(body || '');
+  if (!text.trim().startsWith('.')) {
+    return { action: isSelfChat ? 'test' : 'ignore', parsed: null };
+  }
+  const parsed = parseAdminCommand(text);
+  if (!parsed) return { action: 'ignore', parsed: null };
+  if (isSelfChat) return { action: 'admin', parsed };
+  if (parsed.cmd === 'activar' || parsed.cmd === 'apagar') return { action: 'toggle', parsed };
+  if (parsed.cmd === 'guardar') return { action: 'guardar', parsed };
+  return { action: 'ignore', parsed };
+}
+
 // Apagado/encendido del bot DESDE EL PROPIO NÚMERO DEL BOT (v13.6,
 // Rtj 2026-11-29 12:50): Rtj atiende a un cliente en un chat del
 // 9931813099 y el bot le contesta al cliente en ese mismo chat. Para que
@@ -1580,17 +1634,9 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
       const lines = platformPriceLines(platforms, catalog);
       lines.push(`\n¿Te interesa *perfil* o *cuenta completa*?`);
       out.replies.push(lines.join('\n'));
-      if (!comboOffered || platforms.some((k) => !savedPlatforms.includes(k))) {
-        if (platforms.length >= 2) {
-          const offer = buildComboOffer(platforms, prices);
-          if (offer) out.replies.push(offer);
-        } else {
-          const namedCombos = parseComboList(`${catalog.combos || ''}\n${catalog.stock || ''}`).named;
-          const rec = buildComboRecommendation(platforms, prices, namedCombos);
-          if (rec) out.replies.push(rec);
-        }
-        out.comboOffered = true;
-      }
+      // Rtj 2026-12-01: el bot ya NO ofrece combos por su cuenta. Solo
+      // muestra los precios de la plataforma preguntada; los combos solo
+      // salen si el cliente los pide (.combos o "tienes combos", paso 4b).
       out.nextState = 'asked-kind';
       return out;
     }
@@ -1644,6 +1690,23 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
     return out;
   }
 
+  // 4c) El cliente pregunta CÓMO pagar / transferir (Rtj 2026-12-01):
+  // el bot le da los datos para transferir (.pago). Antes caía en
+  // "No te entendí" porque ningún paso lo detectaba. Va antes del paso 5
+  // para que "¿cómo pago Netflix?" se conteste con los datos y no con
+  // los precios. Si el admin no guardó .pago, se avisa al admin (como en
+  // el paso 3) en vez de inventar datos.
+  if (detectAskPayment(text)) {
+    if (catalog.pago && String(catalog.pago).trim()) {
+      out.replies.push(buildBankDetailsText(catalog.pago));
+    } else {
+      out.replies.push('Claro que sí. Te mando los datos para transferir en un momento, el administrador te los compartirá por aquí.');
+      const payPlatforms = extractPlatforms(text).length ? extractPlatforms(text) : savedPlatforms;
+      out.notifyAdmin = { kind: 'no-pago', platforms: payPlatforms, platformKind: savedKind };
+    }
+    return out;
+  }
+
   // 5) El cliente menciona plataformas. Precios SOLO si PREGUNTA por
   // ellas (Rtj 2026-11-29 11:27): "tienes Disney", "tiene perfil de
   // Disney", "cuánto cuesta". Si solo la menciona (p. ej. manda un
@@ -1668,21 +1731,9 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
     }
     lines.push(`\n¿Te interesa *perfil* o *cuenta completa*?`);
     out.replies.push(lines.join('\n'));
-    // Recomendar combo solo una vez por conversación (o si pide otra plataforma).
-    // Solo si el admin subió precios de combos; si no, no se recomienda nada.
-    if (!comboOffered || mentioned.some((k) => !savedPlatforms.includes(k))) {
-      if (mentioned.length >= 2) {
-        const offer = buildComboOffer(mentioned, prices);
-        if (offer) out.replies.push(offer);
-      } else {
-        // v13.7: pasar los combos nombrados para que la recomendación
-        // diga CUÁLES plataformas trae cada combo, no solo el tamaño.
-        const namedCombos = parseComboList(`${catalog.combos || ''}\n${catalog.stock || ''}`).named;
-        const rec = buildComboRecommendation(mentioned, prices, namedCombos);
-        if (rec) out.replies.push(rec);
-      }
-      out.comboOffered = true;
-    }
+    // Rtj 2026-12-01: el bot ya NO ofrece combos por su cuenta. Solo
+    // muestra los precios de la plataforma preguntada; los combos solo
+    // salen si el cliente los pide (.combos o "tienes combos", paso 4b).
     out.nextState = 'asked-kind';
     return out;
   }
@@ -1707,7 +1758,11 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
   }
 
   // 8) No se entendió: primero buscar en lo aprendido (responde como el
-  // admin); solo si nada se parece, la ayuda corta sin cambiar el estado.
+  // admin); solo si nada se parece, QUEDARSE CALLADO (Rtj 2026-12-01):
+  // el bot es discreto e inteligente y solo habla cuando sabe la respuesta
+  // (plataforma, precio, cómo pagar). El silencio le deja espacio a Rtj
+  // para responderle él mismo al cliente; el bot es un complemento de lo
+  // que Rtj responde, no un reemplazo. Nada de "No te entendí".
   const learned = findKnowledgeAnswer(text, kbEntries);
   if (learned) {
     out.replies.push(learned.entry.answer);
@@ -1715,7 +1770,6 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
     out.kbId = learned.entry.id != null ? learned.entry.id : null;
     return out;
   }
-  out.replies.push('No te entendí, ¿me dices qué plataforma te interesa? También puedo mandarte la lista de precios. 😊');
   return out;
 }
 
