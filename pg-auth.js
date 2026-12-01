@@ -74,8 +74,8 @@ async function removeData(key) {
 // sesiones de otros remitentes. Las funciones puras (qué llave es de qué
 // LID y la consulta de borrado) viven en privado-logica.js para poder
 // probarlas sin base de datos; aquí se re-exportan.
-import { isSignalSessionKeyForLid, buildSignalSessionResetQuery } from './privado-logica.js';
-export { isSignalSessionKeyForLid, buildSignalSessionResetQuery };
+import { isSignalSessionKeyForLid, buildSignalSessionResetQuery, isSignalSessionKeyForIdentity, buildSignalSessionResetQueryForIdentity } from './privado-logica.js';
+export { isSignalSessionKeyForLid, buildSignalSessionResetQuery, isSignalSessionKeyForIdentity, buildSignalSessionResetQueryForIdentity };
 
 // Borra de wa_auth SOLO las sesiones Signal del LID indicado. Devuelve
 // cuántas llaves se borraron (0 si no había ninguna). No toca 'creds' ni
@@ -85,6 +85,18 @@ export async function resetSignalSessionForLid(lid) {
   if (!digits) return 0;
   await ensureTable();
   const { text, values } = buildSignalSessionResetQuery(digits);
+  const { rowCount } = await getPool().query(text, values);
+  return rowCount || 0;
+}
+
+// v14.3: reinicio COMPLETO de una identidad Signal (LID + teléfono).
+// Borra de wa_auth las sesiones de TODAS las formas de la identidad
+// (p. ej. el auto-chat: session-84276083171546.* y session-529931813099.*).
+// Devuelve cuántas llaves se borraron. No toca 'creds' ni otras sesiones.
+export async function resetSignalSessionForIdentity(lid, phone) {
+  const { text, values } = buildSignalSessionResetQueryForIdentity(lid, phone);
+  if (!values.length) return 0;
+  await ensureTable();
   const { rowCount } = await getPool().query(text, values);
   return rowCount || 0;
 }
