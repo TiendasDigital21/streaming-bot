@@ -262,10 +262,22 @@ export async function sendWithRetry(sendFn, jid, content, { attempts = 3, delayM
 // vez por LID hasta que vuelva a llegar un mensaje legible de él.
 export const UNDECRYPTABLE_RESET_THRESHOLD = 3;
 
+// v14.9: cada cuántos mensajes más sin descifrar se vuelve a reiniciar
+// una sesión que SIGUE rota. Antes el reinicio era solo una vez por LID
+// en todo el proceso: si el primer reinicio no bastaba (la sesión se
+// volvió a desincronizar, como el Bad MAC que volvió a las 08:56 del
+// 1 dic tras revincular a las 08:04), el LID quedaba roto para siempre
+// hasta reiniciar el servicio. Ahora, si los mensajes sin descifrar
+// siguen llegando, se reinicia de nuevo cada 10 más. Un mensaje legible
+// sigue limpiando el contador (noteDecrypted), así que una sesión sana
+// nunca se reinicia de más.
+export const UNDECRYPTABLE_RESET_REPEAT = 10;
+
 export class BrokenSessionTracker {
   constructor() {
     this.counts = new Map();
     this.resetDone = new Set();
+    this.lastResetAt = new Map();
   }
 
   // Un mensaje sin descifrar de este LID. Devuelve 'reset' cuando toca
@@ -277,9 +289,20 @@ export class BrokenSessionTracker {
     const n = (this.counts.get(key) || 0) + 1;
     this.counts.set(key, n);
     if (n < UNDECRYPTABLE_RESET_THRESHOLD) return 'wait';
-    if (this.resetDone.has(key)) return 'already';
-    this.resetDone.add(key);
-    return 'reset';
+    const last = this.lastResetAt.get(key);
+    if (last == null) {
+      this.lastResetAt.set(key, n);
+      this.resetDone.add(key);
+      return 'reset';
+    }
+    // v14.9: la sesión sigue rota (siguen llegando mensajes sin
+    // descifrar): se reinicia de nuevo cada UNDECRYPTABLE_RESET_REPEAT
+    // más, en vez de quedarse en 'already' para siempre.
+    if (n - last >= UNDECRYPTABLE_RESET_REPEAT) {
+      this.lastResetAt.set(key, n);
+      return 'reset';
+    }
+    return 'already';
   }
 
   // Un mensaje legible de este LID: la sesión está sana, el contador
@@ -289,6 +312,7 @@ export class BrokenSessionTracker {
     if (!key) return;
     this.counts.delete(key);
     this.resetDone.delete(key);
+    this.lastResetAt.delete(key);
   }
 }
 
@@ -441,6 +465,21 @@ export function buildSignalSessionResetQueryForIdentity(lid, phone) {
 export async function resolveLidPhone(sock, lidJid, deps = {}) {
   const lid = String(lidJid || '').split('@')[0].replace(/\D/g, '');
   if (!lid) return null;
+  // v14.9: atajo para el LID propio del bot. El mapa de Baileys y los
+  // grupos nunca resuelven el LID propio (84276083171546), por eso salía
+  // "LID sin resolver" y los comandos de admin en el chat privado
+  // (.guardar, .resetsesion, .url) no se reconocían como del dueño.
+  // Si el LID que llega es el del propio socket, es el teléfono del bot
+  // (sock.user.id, p. ej. 529931813099@s.whatsapp.net). Funciona también
+  // cuando el LID llega como JID completo (84276083171546@lid): los
+  // dígitos se comparan sin el dominio. No se guarda enlace: la identidad
+  // propia siempre es la misma, no hace falta persistirla.
+  const ownLid = String(sock?.user?.lid || '').split('@')[0].replace(/\D/g, '');
+  const ownPhone = String(sock?.user?.id || '').split('@')[0].replace(/\D/g, '');
+  if (lid && ownLid && lid === ownLid && ownPhone) {
+    console.log('📱 LID propio del bot resuelto directo:', lid, '->', ownPhone);
+    return ownPhone;
+  }
   const { getLidLink, saveLidLink, listOwners } = deps;
   let owners = [];
   try { owners = (await listOwners?.()) || []; } catch (_) {}
@@ -851,13 +890,54 @@ export function buildComboListReply(combosText, size = null, platformKeys = null
   return lines.join('\n');
 }
 
+// Duración en meses que pide el cliente ("Spotify 1 mes", "Canva 3 meses",
+// "ViX 1 año", "spotify 12m", "un mes"). Devuelve el número de meses o
+// null si no pide duración. Se usa en v14.9 para que al preguntar por una
+// duración el bot devuelva el precio DE ESA duración y no otro.
+// OJO: el texto ya viene normalizado con norm() (sin acentos), así que
+// "año" se busca como "ano".
+export function detectDurationMonths(text) {
+  const t = norm(text);
+  if (!t) return null;
+  if (/\bun\s+mes\b/.test(t)) return 1;
+  if (/\bun\s+ano\b/.test(t)) return 12;
+  let m = t.match(/(\d+)\s*(ano|anos)\b/);
+  if (m) return Number(m[1]) * 12;
+  m = t.match(/(\d+)\s*(mes|meses)\b/);
+  if (m) return Number(m[1]);
+  m = t.match(/(\d+)\s*m\b/);
+  if (m) return Number(m[1]);
+  return null;
+}
+
+// Filtra el texto de precios de una plataforma a la duración pedida
+// (v14.9). Si el texto trae variantes con duración ("Perfil 1 mes $90,
+// Perfil 3 meses $220") y el cliente pidió una duración, devuelve solo
+// la variante de esa duración. Si no hay coincidencia, devuelve el texto
+// completo (nunca se esconden precios).
+export function filterPriceTextByDuration(priceText, months) {
+  if (months == null) return String(priceText || '');
+  const text = String(priceText || '');
+  const parts = text.split(',').map((s) => s.trim()).filter(Boolean);
+  if (parts.length <= 1) return text;
+  const kept = parts.filter((part) => detectDurationMonths(part) === months);
+  if (!kept.length) return text;
+  return kept.join(', ');
+}
+
 // Líneas de precio de unas plataformas desde el catálogo del admin.
-function platformPriceLines(keys, catalog) {
+// durationMonths (v14.9): si el cliente pidió una duración (p. ej. 1 mes),
+// solo se muestra la variante de esa duración; si no hay coincidencia se
+// muestra el texto completo (nunca se esconden precios).
+function platformPriceLines(keys, catalog, durationMonths = null) {
   const lines = [];
   for (const key of keys) {
     const saved = catalog.platforms?.[key];
     const inStock = findInStock(catalog.stock || '', key);
-    if (saved && String(saved).trim()) lines.push(`• *${platformLabel(key)}:* ${String(saved).trim()}`);
+    if (saved && String(saved).trim()) {
+      const text = durationMonths != null ? filterPriceTextByDuration(String(saved).trim(), durationMonths) : String(saved).trim();
+      lines.push(`• *${platformLabel(key)}:* ${text}`);
+    }
     else if (inStock) lines.push(`• ${inStock}`);
     else lines.push(`• *${platformLabel(key)}*`);
   }
@@ -1342,6 +1422,21 @@ export function profileVariantLabel(p) {
   return label || 'Perfil';
 }
 
+// Duración de una descripción del catálogo ("1 mes", "3 meses",
+// "1 año (12 meses)", "Perfil individual · 1 mes"). Devuelve la duración
+// normalizada ("1 mes", "3 meses", "1 año") o null si no hay duración.
+// Se usa en v14.9 para distinguir variantes del mismo nombre con
+// distinta duración (Spotify 1 mes $90 y 3 meses $220 eran los dos
+// "Perfil" y el bot no sabía cuál era cuál).
+export function durationLabel(desc) {
+  const s = String(desc || '');
+  const m = s.match(/(\d+)\s*(mes|meses|año|años)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (/año/i.test(m[2])) return n === 1 ? '1 año' : `${n} años`;
+  return n === 1 ? '1 mes' : `${n} meses`;
+}
+
 // Convierte lo parseado del catálogo en lo que guarda el bot:
 // stock (perfiles, cuentas completas y trámites), combos (nombrados y
 // genéricos por tamaño) y precios por plataforma (perfil/completa).
@@ -1371,7 +1466,22 @@ export function buildCatalogFromParsed(parsed) {
     if (perfiles.length === 1) {
       parts.push(`Perfil $${perfiles[0].price}`);
     } else {
-      for (const p of perfiles) parts.push(`${profileVariantLabel(p)} $${p.price}`);
+      // v14.9: si varias variantes comparten la misma etiqueta (p. ej.
+      // Spotify "1 mes" y "3 meses" son los dos "Perfil"), se les agrega
+      // la duración para distinguirlas ("Perfil 1 mes $90, Perfil 3
+      // meses $220"). Sin esto el cliente no sabe cuál precio es de qué
+      // duración y el bot tampoco puede filtrar por duración.
+      const labels = perfiles.map((p) => profileVariantLabel(p));
+      const labelCount = {};
+      for (const l of labels) labelCount[l] = (labelCount[l] || 0) + 1;
+      for (let i = 0; i < perfiles.length; i++) {
+        let label = labels[i];
+        if (labelCount[label] > 1) {
+          const dur = durationLabel(perfiles[i].desc);
+          if (dur && !label.toLowerCase().includes(dur.toLowerCase())) label = `${label} ${dur}`;
+        }
+        parts.push(`${label} $${perfiles[i].price}`);
+      }
     }
     if (v.completa != null) parts.push(`Completa $${v.completa}`);
     if (parts.length) platforms[key] = parts.join(', ');
@@ -1604,6 +1714,10 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
 
   const t = norm(text);
   if (!t) return out;
+  // v14.9: duración que pide el cliente (p. ej. "Spotify 1 mes" -> 1).
+  // Se pasa a platformPriceLines para devolver solo el precio de esa
+  // duración; si no pide duración, se muestran todos los precios.
+  const durationMonths = detectDurationMonths(text);
 
   // 2) El cliente dice que no.
   if (detectNo(text)) {
@@ -1631,7 +1745,7 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
     // mandan los datos.
     const kind = detectKind(text) || savedKind;
     if (!kind) {
-      const lines = platformPriceLines(platforms, catalog);
+      const lines = platformPriceLines(platforms, catalog, durationMonths);
       lines.push(`\n¿Te interesa *perfil* o *cuenta completa*?`);
       out.replies.push(lines.join('\n'));
       // Rtj 2026-12-01: el bot ya NO ofrece combos por su cuenta. Solo
@@ -1719,7 +1833,7 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
       out.nextState = 'browsing';
       return out;
     }
-    const lines = platformPriceLines(mentioned, catalog);
+    const lines = platformPriceLines(mentioned, catalog, durationMonths);
     const kind = detectKind(text);
     if (kind) {
       out.kind = kind;
@@ -1742,7 +1856,7 @@ export function decideClientReply({ text = '', hasImage = false, conv = null, ca
   const kind = detectKind(text);
   if (kind && savedPlatforms.length) {
     out.kind = kind;
-    const lines = platformPriceLines(savedPlatforms, catalog);
+    const lines = platformPriceLines(savedPlatforms, catalog, durationMonths);
     lines.push(`\nPerfecto, ${savedPlatforms.map(platformLabel).join(', ')} en *${kind}*. ¿Te lo aparto? Mándame *"quiero"* y te paso los datos para transferir.`);
     out.replies.push(lines.join('\n'));
     out.nextState = 'browsing';
