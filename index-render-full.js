@@ -75,6 +75,7 @@ import {
   buildSelfToggleConfirmText,
   isSelfChatJid,
   getQuotedMessage,
+  getQuotedParentMessage,
   numberCandidates,
   extractQAPairFromQuote,
   buildSelfChatKnowledgeEntries,
@@ -922,7 +923,33 @@ async function handleSelfGuardar(sock, msg, clientNumber) {
   }
   const clientDigits = String(clientNumber).replace(/\D/g, '');
   const quotedFromClient = Boolean(quotedDigits) && numberCandidates(quotedDigits).includes(clientDigits);
-  const pair = extractQAPairFromQuote({ quotedText: quoted.text, quotedFromClient, transcript: conv?.transcript || [] });
+  // v14.7: cita anidada (a qué respondía el mensaje citado). Si Rtj cita
+  // su respuesta o la copia del bot y la conversación no trae la pregunta,
+  // la cita anidada es la pregunta del cliente. Se resuelve igual que la
+  // cita (el participante puede venir como LID).
+  const parent = getQuotedParentMessage(msg);
+  let parentFromClient = false;
+  if (parent && parent.participantJid) {
+    let parentDigits = String(parent.participantJid).split('@')[0].replace(/\D/g, '');
+    if (String(parent.participantJid).endsWith('@lid')) {
+      const pn = await phoneForLid(sock, parent.participantJid);
+      if (pn) parentDigits = String(pn).replace(/\D/g, '');
+    }
+    parentFromClient = Boolean(parentDigits) && numberCandidates(parentDigits).includes(clientDigits);
+  }
+  let pair = extractQAPairFromQuote({ quotedText: quoted.text, quotedFromClient, transcript: conv?.transcript || [], quotedParentText: parent?.text || '', quotedParentFromClient: parentFromClient });
+  if (!pair || !pair.question || !pair.answer) {
+    // Respaldo (v14.7): la conversación de este cliente puede vivir bajo
+    // otro rentero (el número es dueño y cliente a la vez). Buscarla en
+    // todas las conversaciones y probar con su transcript.
+    for (const c of allConvs) {
+      if (!c || !Array.isArray(c.transcript) || c === conv) continue;
+      const cDigits = String(c.clientNumber || '').replace(/\D/g, '');
+      if (!cDigits || !numberCandidates(cDigits).includes(clientDigits)) continue;
+      const p2 = extractQAPairFromQuote({ quotedText: quoted.text, quotedFromClient, transcript: c.transcript, quotedParentText: parent?.text || '', quotedParentFromClient: parentFromClient });
+      if (p2 && p2.question && p2.answer) { pair = p2; break; }
+    }
+  }
   if (!pair || !pair.question || !pair.answer) {
     await sock.sendMessage(chatJid, { text: '⚠️ No encontré la pregunta y la respuesta para guardar. Cita TU respuesta con *.guardar* (la que le mandaste al cliente) y la guardo con su pregunta.' });
     return;

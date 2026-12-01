@@ -143,6 +143,29 @@ export function getQuotedMessage(msg) {
   return { text: String(text || '').trim(), participantJid: ctx.participant || null };
 }
 
+// Mensaje al que respondía el mensaje citado (la "cita anidada", v14.7,
+// Rtj 2026-12-01): cuando Rtj responde a la pregunta del cliente con su
+// respuesta y luego cita esa respuesta (o la copia que el bot repite) con
+// .guardar, la cita anidada ES la pregunta del cliente. Sirve de respaldo
+// cuando la conversación guardada no trae el par (transcript vacío o bajo
+// otro rentero). Devuelve { text, participantJid } o null si el mensaje
+// citado no respondía a nada.
+export function getQuotedParentMessage(msg) {
+  const ctx = msg?.message?.extendedTextMessage?.contextInfo;
+  const q = ctx?.quotedMessage;
+  if (!q) return null;
+  const parentCtx = q?.extendedTextMessage?.contextInfo;
+  const pq = parentCtx?.quotedMessage;
+  if (!pq) return null;
+  const text =
+    (typeof pq.conversation === 'string' ? pq.conversation : '') ||
+    (typeof pq.extendedTextMessage?.text === 'string' ? pq.extendedTextMessage.text : '') ||
+    (typeof pq.imageMessage?.caption === 'string' ? pq.imageMessage.caption : '') ||
+    (typeof pq.videoMessage?.caption === 'string' ? pq.videoMessage.caption : '') ||
+    (typeof pq.documentMessage?.caption === 'string' ? pq.documentMessage.caption : '');
+  return { text: String(text || '').trim(), participantJid: parentCtx.participant || null };
+}
+
 // ¿El error es porque el bot no es administrador del grupo? WhatsApp
 // devuelve 403 / not-authorized cuando groupSettingUpdate o
 // groupParticipantsUpdate los pide alguien que no es admin del grupo.
@@ -1079,12 +1102,20 @@ export function extractQAPairs(transcript) {
 // conversación; si no hay (porque Rtj la contestó a mano y eso no queda
 // en la conversación), answer es null y hay que citar la respuesta.
 // transcript: [{ role: 'client'|'bot'|'admin', text }].
+// Respaldo v14.7 (Rtj 2026-12-01): si la conversación no trae la pregunta
+// del cliente (transcript vacío o sin mensaje del cliente), se usa la cita
+// anidada — el mensaje al que respondía el mensaje citado — como pregunta,
+// cuando esa cita anidada es del cliente (quotedParentText +
+// quotedParentFromClient). Así .guardar funciona cite Rtj su respuesta o
+// la copia que el bot repite, que tienen el mismo texto.
 // Devuelve { question, answer } o null si no hay con qué armar el par.
-export function extractQAPairFromQuote({ quotedText, quotedFromClient, transcript }) {
+export function extractQAPairFromQuote({ quotedText, quotedFromClient, transcript, quotedParentText, quotedParentFromClient }) {
   const q = String(quotedText || '').trim();
   const msgs = (transcript || []).filter((m) => m && String(m.text || '').trim());
-  if (!q || !msgs.length) return null;
+  const parentQ = String(quotedParentText || '').trim();
+  if (!q) return null;
   if (quotedFromClient) {
+    if (!msgs.length) return null;
     const idx = msgs.findIndex((m) => m.role === 'client' && norm(m.text) === norm(q));
     if (idx < 0) return { question: q, answer: null };
     for (let i = idx + 1; i < msgs.length; i++) {
@@ -1097,6 +1128,11 @@ export function extractQAPairFromQuote({ quotedText, quotedFromClient, transcrip
   const answer = q;
   for (let i = msgs.length - 1; i >= 0; i--) {
     if (msgs[i].role === 'client') return { question: String(msgs[i].text).trim(), answer };
+  }
+  // Respaldo v14.7: la cita anidada (a qué respondía el mensaje citado)
+  // es la pregunta del cliente.
+  if (parentQ && quotedParentFromClient) {
+    return { question: parentQ, answer };
   }
   return null;
 }
