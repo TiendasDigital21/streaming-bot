@@ -40,6 +40,49 @@ function ensureTable() {
   return tableReady;
 }
 
+// ---- v14.10 (2 dic 2026): latido del bot (igual que la Tienda) ----
+// Una sola fila (id = 1) en grupo_heartbeat con la última hora en que
+// Baileys estuvo conectado y la última hora en que se procesó un mensaje.
+// Se escribe cada 5 minutos mientras el bot está vivo; si el panel sigue
+// vivo pero el latido es viejo, Baileys se cayó. Solo diagnóstico: no
+// toca comandos, sesiones ni precios.
+export const GRUPO_HEARTBEAT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS grupo_heartbeat (
+  id INTEGER PRIMARY KEY,
+  last_connected_at BIGINT,
+  last_message_at BIGINT,
+  updated_at BIGINT NOT NULL
+);`;
+
+let heartbeatTableReady = null;
+
+function ensureHeartbeatTable() {
+  if (!heartbeatTableReady) {
+    heartbeatTableReady = getPool().query(GRUPO_HEARTBEAT_TABLE_SQL).catch((err) => {
+      heartbeatTableReady = null;
+      throw err;
+    });
+  }
+  return heartbeatTableReady;
+}
+
+// Escribe el latido (última conexión y último mensaje procesado).
+export async function saveHeartbeat(connectedAt, messageAt) {
+  await ensureHeartbeatTable();
+  await getPool().query(
+    `INSERT INTO grupo_heartbeat (id, last_connected_at, last_message_at, updated_at)
+     VALUES (1, $1, $2, $3)
+     ON CONFLICT (id) DO UPDATE SET last_connected_at = EXCLUDED.last_connected_at, last_message_at = EXCLUDED.last_message_at, updated_at = EXCLUDED.updated_at`,
+    [connectedAt || null, messageAt || null, Date.now()]
+  );
+}
+
+// Leer el último latido guardado (null si el bot nunca escribió uno).
+export async function getHeartbeat() {
+  await ensureHeartbeatTable();
+  const { rows } = await getPool().query('SELECT * FROM grupo_heartbeat WHERE id = 1');
+  return rows[0] || null;
+}
+
 const fixKeyName = (key) => key?.replace(/\//g, '__')?.replace(/:/g, '-');
 
 async function readData(key) {

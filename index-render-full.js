@@ -111,9 +111,10 @@ import {
   BrokenSessionTracker,
   SentMessageCache,
   wrapSendMessageForRetryCache,
-  sendWithRetry
+  sendWithRetry,
+  buildHealthStatus
 } from './privado-logica.js';
-import { usePgAuthState, resetSignalSessionForLid, resetSignalSessionForIdentity } from './pg-auth.js';
+import { usePgAuthState, resetSignalSessionForLid, resetSignalSessionForIdentity, saveHeartbeat, getHeartbeat } from './pg-auth.js';
 
 // Pie de firma en grupos (v12, Rtj 2026-11-28 14:14): TODOS los mensajes
 // del bot en grupos llevan el pie "Streaming Bot — no me mandes mensajes,
@@ -173,6 +174,31 @@ const PANEL_PORT = Number(process.env.PANEL_PORT || 3000);
 let activeSocket = null;
 let pairingRequested = false; // Solo arreglo de conexión: pedir el código una sola vez por intento.
 let lastPairingCode = null; // v12.1 (28 nov 2026): último código de vinculación pedido; lo expone /api/pairing-code para que Nena lo lea sin entrar a los logs de Render (el navegador no lo reporta). Se borra al vincularse (creds.update) y solo vale mientras el bot esté sin sesión.
+
+// Latido del bot (v14.10, igual que la Tienda): última hora en que
+// Baileys estuvo conectado y última hora en que se procesó un mensaje.
+// Se escribe en la base cada 5 minutos mientras el bot está vivo
+// (saveHeartbeat) y se expone en GET /health y en el panel. Si el panel
+// sigue vivo pero el latido es viejo, Baileys se cayó.
+let baileysConnected = false;
+let lastConnectedAt = null;
+let lastMessageAt = null;
+let heartbeatStarted = false;
+
+async function writeHeartbeat() {
+  try {
+    await saveHeartbeat(lastConnectedAt, lastMessageAt);
+  } catch (err) {
+    console.error('No se pudo escribir el latido:', err?.message || err);
+  }
+}
+
+function startHeartbeat() {
+  if (heartbeatStarted) return;
+  heartbeatStarted = true;
+  writeHeartbeat();
+  setInterval(writeHeartbeat, 5 * 60 * 1000);
+}
 
 const INFO_KEYS = {
   pago: 'pago',
@@ -443,6 +469,24 @@ function startAdminPanelServer() {
       }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(fs.readFileSync(panelPath, 'utf-8'));
+    }
+
+    // GET /health (v14.10, igual que la Tienda): estado de la conexión de
+    // Baileys y última actividad. El panel sigue vivo aunque Baileys
+    // caiga, así que el monitor de URL no sirve para saber si el bot
+    // está caído: esto sí, porque el latido solo se escribe mientras
+    // Baileys está conectado y procesando mensajes.
+    if (req.method === 'GET' && urlPath === '/health') {
+      let dbHeartbeat = null;
+      try { dbHeartbeat = await getHeartbeat(); } catch (_) {}
+      const status = buildHealthStatus({
+        connected: baileysConnected,
+        lastConnectedAt,
+        lastMessageAt,
+        now: Date.now()
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ...status, dbHeartbeat }));
     }
 
     if (req.method === 'GET' && urlPath === '/api/groups') {
@@ -1588,6 +1632,11 @@ async function startBot() {
     if (connection === 'open') {
       lastPairingCode = null; // v12.1: ya vinculado, el código deja de valer.
       console.log('✅ STREAMING BOT conectado y listo.');
+      // v14.10: latido (igual que la Tienda): marcar la conexión y
+      // arrancar la escritura del latido cada 5 minutos.
+      baileysConnected = true;
+      lastConnectedAt = Date.now();
+      startHeartbeat();
       watchCountdowns(sock);
       watchPrivateFollowups(sock);
       // v13: rellenar los nombres de los grupos ya rentados que aún no lo
@@ -1596,6 +1645,9 @@ async function startBot() {
       // lo reintenta al cargar).
       backfillGroupNames(sock).catch((err) => console.error('No se pudieron rellenar los nombres de los grupos:', err?.message || err));
     } else if (connection === 'close') {
+      // v14.10: latido (igual que la Tienda): Baileys ya no está
+      // conectado; /health lo refleja hasta la próxima conexión.
+      baileysConnected = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       // Fix (v5, 2026-11-27, igual que la Tienda): NO reconectar en 440
       // (conflicto: otra instancia tomó la sesión) ni en 401, porque
@@ -1652,6 +1704,9 @@ async function startBot() {
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
+    // v14.10: latido (igual que la Tienda): marcar el último mensaje
+    // procesado; /health lo expone con sus segundos desde entonces.
+    lastMessageAt = Date.now();
     // Diagnóstico (v5, 2026-11-27): registrar cada mensaje entrante para
     // saber si WhatsApp los está entregando al bot o no llegan.
     console.log('📩 Mensaje entrante: tipo', type, '| cantidad', messages.length, '| chat', messages[0]?.key?.remoteJid || 'sin chat', '| alt', messages[0]?.key?.remoteJidAlt || '');

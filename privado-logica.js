@@ -11,6 +11,18 @@
 // NO los ofrece por su cuenta (Rtj 2026-12-01).
 // Seguimiento a los 10 minutos si el cliente tarda; despedida si no contesta.
 
+// LID del WhatsApp Business de Rtj (9934076547) y su teléfono.
+// (v14.10, 2026-12-02): atajo igual que el del LID propio (v14.9). El
+// Business a veces llega como @lid y ni el mapa de Baileys ni los enlaces
+// guardados ni los grupos lo resuelven, así que el bot no reconocía a
+// Rtj como dueño en privado y .url/.guardar/.stock/.pago se perdían en
+// silencio (el bot los trataba como mensaje de cliente). Con este atajo
+// el LID del Business siempre resuelve a su número, sin depender de la
+// base ni de los grupos. El LID es la identidad estable de esa cuenta
+// de WhatsApp y no cambia.
+export const BUSINESS_LID = '58145737052244';
+export const BUSINESS_PHONE = '529934076547';
+
 export const FOLLOWUP_MS = 10 * 60 * 1000; // 10 minutos sin respuesta -> seguimiento
 export const FAREWELL_AFTER_FOLLOWUP_MS = 10 * 60 * 1000; // 10 min más sin respuesta -> despedida
 
@@ -268,10 +280,16 @@ export const UNDECRYPTABLE_RESET_THRESHOLD = 3;
 // volvió a desincronizar, como el Bad MAC que volvió a las 08:56 del
 // 1 dic tras revincular a las 08:04), el LID quedaba roto para siempre
 // hasta reiniciar el servicio. Ahora, si los mensajes sin descifrar
-// siguen llegando, se reinicia de nuevo cada 10 más. Un mensaje legible
+// siguen llegando, se reinicia de nuevo cada 50 más. Un mensaje legible
 // sigue limpiando el contador (noteDecrypted), así que una sesión sana
 // nunca se reinicia de más.
-export const UNDECRYPTABLE_RESET_REPEAT = 10;
+// v14.10 (2 dic 2026): se calmó de 10 a 50. La ráfaga de Bad MAC del
+// 1 dic a las 22:19 (443 mensajes sin descifrar en 5 segundos) disparó
+// ~44 reinicios seguidos, borrando llaves y obligando a Baileys a
+// renegociar sin parar; la Tienda, que ante lo mismo no toca nada, se
+// mantuvo estable. Con 50, esa misma ráfaga dispara ~9. El primer
+// reinicio (al tercer mensaje) no cambia.
+export const UNDECRYPTABLE_RESET_REPEAT = 50;
 
 export class BrokenSessionTracker {
   constructor() {
@@ -314,6 +332,28 @@ export class BrokenSessionTracker {
     this.resetDone.delete(key);
     this.lastResetAt.delete(key);
   }
+}
+
+// ---- v14.10 (2 dic 2026): estado de salud para GET /health (puro) ----
+// Igual que la Tienda: si Baileys está conectado, cuándo se conectó por
+// última vez y cuándo se procesó el último mensaje, con sus segundos
+// desde entonces. El panel sigue vivo aunque Baileys caiga, así que el
+// monitor de URL no sirve para saber si el bot está caído: esto sí,
+// porque el latido solo se escribe mientras Baileys está conectado y
+// procesando mensajes. Puro para poder probarlo sin Baileys ni base.
+export function buildHealthStatus({ connected, lastConnectedAt: connectedAt, lastMessageAt: messageAt, now }) {
+  const t = Number(now || Date.now());
+  const iso = (v) => (v ? new Date(Number(v)).toISOString() : null);
+  const secs = (v) => (v ? Math.max(0, Math.floor((t - Number(v)) / 1000)) : null);
+  return {
+    connected: Boolean(connected),
+    lastConnectedAt: connectedAt || null,
+    lastMessageAt: messageAt || null,
+    lastConnectedAtISO: iso(connectedAt),
+    lastMessageAtISO: iso(messageAt),
+    secondsSinceConnected: secs(connectedAt),
+    secondsSinceMessage: secs(messageAt)
+  };
 }
 
 // Caché de mensajes enviados para que Baileys pueda reenviarlos cuando un
@@ -479,6 +519,16 @@ export async function resolveLidPhone(sock, lidJid, deps = {}) {
   if (lid && ownLid && lid === ownLid && ownPhone) {
     console.log('📱 LID propio del bot resuelto directo:', lid, '->', ownPhone);
     return ownPhone;
+  }
+  // v14.10: atajo para el LID del Business de Rtj. Igual que el LID
+  // propio (v14.9): si el LID que llega es el del Business, es el
+  // teléfono del dueño. Sin esto, cuando WhatsApp manda el privado como
+  // @lid y el mapa/enlace/grupos no lo resuelven, el bot no reconoce a
+  // Rtj como dueño y .url/.guardar/.stock/.pago se pierden en silencio.
+  // No se guarda enlace: el Business siempre es el mismo dueño.
+  if (lid === BUSINESS_LID) {
+    console.log('📱 LID del Business resuelto directo:', lid, '->', BUSINESS_PHONE);
+    return BUSINESS_PHONE;
   }
   const { getLidLink, saveLidLink, listOwners } = deps;
   let owners = [];
